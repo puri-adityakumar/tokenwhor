@@ -118,7 +118,7 @@ fn register(tx: Sender<Event>) -> Result<tray_icon::TrayIcon, Box<dyn Error>> {
 }
 
 pub fn position_panel(window: &Window, anchor: Anchor) {
-    let Ok(handle) = window.window_handle() else {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
     };
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
