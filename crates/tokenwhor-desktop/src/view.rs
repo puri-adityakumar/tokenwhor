@@ -1,6 +1,8 @@
-use crate::data::{Data, Usage};
+use crate::data::{Data, LOCAL_DEVICE, Usage};
 use crate::native;
+#[cfg(target_os = "macos")]
 use crate::status::{self, OutsideClick};
+#[cfg(target_os = "macos")]
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight,
@@ -14,6 +16,13 @@ use tokenwhor_app::dashboard::{
 };
 use tokenwhor_core::format::{fmt_number, fmt_tokens};
 use tokenwhor_core::types::HarnessId;
+
+#[cfg(target_os = "macos")]
+const MONOSPACE: &str = "Menlo";
+#[cfg(target_os = "windows")]
+const MONOSPACE: &str = "Consolas";
+#[cfg(target_os = "linux")]
+const MONOSPACE: &str = "DejaVu Sans Mono";
 
 const THEMES: [&str; 4] = [
     "champagne-dark",
@@ -66,6 +75,7 @@ impl Palette {
 pub struct Dashboard {
     usage: Entity<Usage>,
     _subscriptions: Vec<Subscription>,
+    #[cfg(target_os = "macos")]
     _outside: Option<(OutsideClick, gpui::Task<()>)>,
     focus: FocusHandle,
     widget: bool,
@@ -98,9 +108,10 @@ impl Dashboard {
         let mut subscriptions = vec![cx.observe_in(&usage, window, |_, _, window, cx| {
             cx.notify();
             window.refresh();
+            #[cfg(target_os = "macos")]
             status::request_frame(window);
         })];
-        let outside = if widget {
+        if widget {
             let mut was_active = false;
             subscriptions.push(cx.observe_window_activation(window, move |_, window, _| {
                 let active = window.is_window_active();
@@ -109,6 +120,9 @@ impl Dashboard {
                 }
                 was_active = active;
             }));
+        }
+        #[cfg(target_os = "macos")]
+        let outside = if widget {
             let (tx, mut rx) = mpsc::unbounded();
             OutsideClick::new(move || {
                 let _ = tx.unbounded_send(());
@@ -139,6 +153,7 @@ impl Dashboard {
             theme,
             pattern,
             _subscriptions: subscriptions,
+            #[cfg(target_os = "macos")]
             _outside: outside,
             emblems: std::array::from_fn(|i| Rc::new(emblem(i, pattern))),
             view: 0,
@@ -319,7 +334,7 @@ impl Dashboard {
             .flex()
             .gap_2()
             .items_center()
-            .font_family("Menlo")
+            .font_family(MONOSPACE)
             .font_weight(FontWeight::SEMIBOLD)
             .text_size(px(17.0))
             .child(mark)
@@ -471,7 +486,7 @@ impl Dashboard {
                 })
                 .flex_1()
                 .text_center()
-                .font_family("Menlo")
+                .font_family(MONOSPACE)
                 .text_size(px(10.0))
                 .py_1()
                 .child(entry.date.format("%d").to_string())
@@ -554,18 +569,20 @@ impl Dashboard {
                 .px_2()
                 .py_1()
                 .w_full()
-                .child(self.emblem(i, 28.0))
+                .child(self.emblem(i, if self.widget { 20.0 } else { 28.0 }))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .child(div().truncate().child(row.name.clone()))
-                        .child(self.small(format!("{} sessions", row.sessions))),
+                        .when(!self.widget, |d| {
+                            d.child(self.small(format!("{} sessions", row.sessions)))
+                        }),
                 )
                 .child(
                     div()
                         .text_right()
-                        .font_family("Menlo")
+                        .font_family(MONOSPACE)
                         .text_sm()
                         .child(fmt_tokens(row.tokens as f64))
                         .child(self.small(format!("{:.0}%", row.share))),
@@ -595,7 +612,7 @@ impl Dashboard {
                         div()
                             .text_right()
                             .min_w_0()
-                            .font_family("Menlo")
+                            .font_family(MONOSPACE)
                             .text_size(px(11.0))
                             .child(value.clone()),
                     )
@@ -1065,19 +1082,25 @@ impl Dashboard {
     }
 
     fn widget(&self, data: &Data, cx: &Context<Self>) -> Div {
-        let color = self.palette();
         let today = &data.week.days[WEEK - 1];
         let day = &data.week.days[self.day];
         div()
             .child(
                 div()
-                    .my_3()
+                    .my_2()
                     .child(self.small("Today"))
                     .child(
                         div()
-                            .text_size(px(34.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{} tokens", fmt_tokens(today.tokens as f64))),
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(34.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(fmt_tokens(today.tokens as f64)),
+                            )
+                            .child(self.small("tokens").pb_1()),
                     )
                     .child(self.small(format!(
                         "{} sessions · {} known cost",
@@ -1090,7 +1113,7 @@ impl Dashboard {
                 data,
                 data.week.graph(Metric::Tokens, None),
                 Plot::Stacked,
-                77.0,
+                52.0,
                 cx,
             ))
             .child(div().my_2().child(self.small(format!(
@@ -1099,32 +1122,47 @@ impl Dashboard {
                 fmt_tokens(day.tokens as f64)
             ))))
             .child(self.rows(data, 3, cx))
+    }
+
+    fn widget_footer(&self, data: Option<&Data>, cx: &Context<Self>) -> Div {
+        let color = self.palette();
+        div()
+            .flex_shrink_0()
+            .mx(px(15.0))
+            .pb_2()
             .child(
                 split()
-                    .mt_3()
                     .pt_2()
                     .border_t_1()
                     .border_color(rgb(color.rule))
-                    .when_some(data.rows.get(self.selected(&data.rows)), |d, row| {
-                        let id = row.id.clone();
-                        d.child(
-                            self.button("widget-inspect", false, cx, move |_, window, cx| {
-                                window.remove_window();
-                                let id = id.clone();
-                                App::defer(cx, move |cx| native::handoff(Some(id), cx));
-                            })
-                            .text_color(rgb(color.accent))
-                            .child(format!("Inspect {} ↗", row.name)),
-                        )
-                    })
+                    .when_some(
+                        data.and_then(|data| data.rows.get(self.selected(&data.rows))),
+                        |d, row| {
+                            let id = row.id.clone();
+                            d.child(
+                                self.button("widget-inspect", false, cx, move |_, _, cx| {
+                                    let id = id.clone();
+                                    App::defer(cx, move |cx| native::handoff(Some(id), cx));
+                                })
+                                .text_color(rgb(color.accent))
+                                .child(format!("Inspect {} ↗", row.name)),
+                            )
+                        },
+                    )
                     .child(
-                        self.button("widget-dashboard", false, cx, |_, window, cx| {
-                            window.remove_window();
+                        self.button("widget-dashboard", false, cx, |_, _, cx| {
                             App::defer(cx, move |cx| native::handoff(None, cx));
                         })
                         .text_color(rgb(color.accent))
                         .child("Dashboard ↗"),
                     ),
+            )
+            .child(
+                self.button("widget-quit", false, cx, |_, _, cx| native::quit(cx))
+                    .mt_2()
+                    .text_color(rgb(color.muted))
+                    .text_size(px(10.0))
+                    .child("Quit TokenWhor"),
             )
     }
 
@@ -1136,10 +1174,15 @@ impl Dashboard {
             return;
         }
         if self.editing {
+            let shortcut = if cfg!(target_os = "macos") {
+                mods.platform
+            } else {
+                mods.control
+            };
             match key {
                 "escape" | "enter" => self.editing = false,
-                "a" if mods.platform => self.replace_filter = true,
-                "v" if mods.platform => {
+                "a" if shortcut => self.replace_filter = true,
+                "v" if shortcut => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         self.push_filter(&text);
                     }
@@ -1230,7 +1273,7 @@ impl Render for Dashboard {
                 .child(
                     self.small(
                         data.as_ref()
-                            .map_or("This Mac", |d| d.location.as_str())
+                            .map_or(LOCAL_DEVICE, |d| d.location.as_str())
                             .to_owned(),
                     ),
                 )
@@ -1279,7 +1322,8 @@ impl Render for Dashboard {
             .text_color(rgb(color.fg))
             .font_family(".SystemUIFont")
             .text_size(px(13.0));
-        root.when(!self.widget, |d| d.child(self.sidebar(live_only, cx)))
+        root.when(self.widget, |d| d.flex_col())
+            .when(!self.widget, |d| d.child(self.sidebar(live_only, cx)))
             .child(
                 page.px(if self.widget { px(15.0) } else { px(24.0) })
                     .py_4()
@@ -1301,17 +1345,11 @@ impl Render for Dashboard {
                             d.child(div().mb_2().text_color(rgb(color.accent)).child(warning))
                         },
                     )
-                    .child(body)
-                    .when(self.widget, |d| {
-                        d.child(
-                            self.button("widget-quit", false, cx, |_, _, cx| cx.quit())
-                                .mt_2()
-                                .text_color(rgb(color.muted))
-                                .text_size(px(10.0))
-                                .child("Quit TokenWhor"),
-                        )
-                    }),
+                    .child(body),
             )
+            .when(self.widget, |d| {
+                d.child(self.widget_footer(data.as_deref(), cx))
+            })
     }
 }
 

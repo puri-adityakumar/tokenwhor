@@ -6,6 +6,11 @@ use tokenwhor_app::{StatsOptions, StatsService, StatsSnapshot};
 use tokenwhor_core::format::{fmt_number, fmt_tokens};
 use tokenwhor_core::types::{CostSource, total_tokens};
 
+#[cfg(target_os = "macos")]
+pub const LOCAL_DEVICE: &str = "This Mac";
+#[cfg(not(target_os = "macos"))]
+pub const LOCAL_DEVICE: &str = "This device";
+
 pub struct Record {
     pub name: String,
     pub value: String,
@@ -233,8 +238,8 @@ impl Data {
             ],
         ));
         let location = match hosted.selected_device.as_str() {
-            "this" => "This Mac",
-            "all" if matches!(hosted.state, tokenwhor_app::load::HostedState::Off) => "This Mac",
+            "this" => LOCAL_DEVICE,
+            "all" if matches!(hosted.state, tokenwhor_app::load::HostedState::Off) => LOCAL_DEVICE,
             "all" => "All devices",
             id => hosted
                 .devices
