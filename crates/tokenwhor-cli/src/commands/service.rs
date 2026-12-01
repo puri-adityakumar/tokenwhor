@@ -1,6 +1,6 @@
 //! `tokenwhor-rs service install|uninstall|status`, ported 1:1 from
-//! `apps/cli/src/commands/service.ts` (launchd on macOS; a crontab hint
-//! everywhere else). The agent label stays `sh.tokenwhor.sync` so an
+//! `apps/cli/src/commands/service.ts` (launchd on macOS and scheduling hints
+//! on other platforms). The agent label stays `sh.tokenwhor.sync` so an
 //! installation replaces — not duplicates — the TS tool's agent.
 
 use std::path::{Path, PathBuf};
@@ -363,7 +363,7 @@ pub fn run_service(rest: &[String]) -> i32 {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn run_service(rest: &[String]) -> i32 {
     let (sub, schedule_args) = match rest.split_first() {
         Some((sub, schedule_args)) => (sub.as_str(), schedule_args),
@@ -394,6 +394,35 @@ pub fn run_service(rest: &[String]) -> i32 {
         0
     } else {
         2
+    }
+}
+
+#[cfg(windows)]
+pub fn run_service(rest: &[String]) -> i32 {
+    let (sub, schedule_args) = rest
+        .split_first()
+        .map_or(("", &[][..]), |(sub, args)| (sub.as_str(), args));
+    let schedule = match parse_schedule(schedule_args) {
+        Ok(schedule) => schedule,
+        Err(message) => {
+            eprintln!("tokenwhor: {message}");
+            return 2;
+        }
+    };
+    let s = spec(schedule);
+    let trigger = match schedule {
+        Schedule::Daily { hour, minute } => format!("Daily at {hour:02}:{minute:02}"),
+        Schedule::Every(seconds) => {
+            format!("At log on, repeating every {} minutes", seconds / 60)
+        }
+    };
+    println!("Use Windows Task Scheduler to set up automatic sync.");
+    println!("  Program/script: {}", s.program[0]);
+    println!("  Add arguments: {}", s.program[1]);
+    println!("  Trigger: {trigger}");
+    match sub {
+        "install" | "status" | "uninstall" => 0,
+        _ => 2,
     }
 }
 

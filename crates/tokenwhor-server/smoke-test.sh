@@ -92,7 +92,7 @@ totals() {
 
 pending() {
     local actual
-    actual=$(client "$1" cloud status | sed -n 's/^Pending changes in next batch: //p')
+    actual=$(client "$1" cloud status | sed -n 's/^Pending changes: //p')
     expect "$2" "$actual" "Device $1 pending changes"
 }
 

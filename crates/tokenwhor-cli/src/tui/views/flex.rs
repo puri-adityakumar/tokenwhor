@@ -519,20 +519,14 @@ pub fn print_card(args: &crate::cli::CliArgs, _argv: &[String], level: u8) -> Re
         .or_else(|| crossterm::terminal::size().ok().map(|(c, _)| c as usize))
         .unwrap_or(100);
     let width = width.clamp(60, 120);
-    print!(
-        "{}",
-        card_ansi(
-            level,
-            &snapshot.aggregate,
-            &snapshot.sessions,
-            &snapshot.harnesses,
-            width,
-            now
-        )
-    );
-    use std::io::Write as _;
-    let _ = std::io::stdout().flush();
-    Ok(())
+    crate::write_stdout(&card_ansi(
+        level,
+        &snapshot.aggregate,
+        &snapshot.sessions,
+        &snapshot.harnesses,
+        width,
+        now,
+    ))
 }
 
 #[cfg(test)]

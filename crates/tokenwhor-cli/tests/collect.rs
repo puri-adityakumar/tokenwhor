@@ -2,21 +2,18 @@
 //! `tokenwhor-rs` binary — the wiring the scan's self-exec isolation depends
 //! on (TS collector.ts behind scan.ts's Bun.spawn).
 
+mod common;
+
 use std::process::Command;
 
-use tokenwhor_harnesses::providers::registry::Provider;
-use tokenwhor_harnesses::scan::{CollectorCmd, collect_harness_with};
+use common::isolated_cli;
 
 fn bin() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tokenwhor-rs"));
-    command.env_clear().env(
-        "HOME",
-        std::env::temp_dir().join(format!(
-            "tokenwhor-absent-collect-home-{}",
-            std::process::id()
-        )),
-    );
-    command
+    let home = std::env::temp_dir().join(format!(
+        "tokenwhor-absent-collect-home-{}",
+        std::process::id()
+    ));
+    isolated_cli(&home)
 }
 
 #[test]
@@ -68,37 +65,6 @@ fn a_registered_harness_answers_with_a_valid_envelope() {
         );
         assert_eq!(envelope["result"]["id"], id);
     }
-}
-
-#[test]
-#[ignore = "explicit live source test; fixture subprocess path is covered separately"]
-fn the_scan_spawns_this_binary_as_the_collector_child() {
-    // The production isolation path, driven against the actual binary the
-    // way collect_harness does by default (current_exe --collect <id>).
-    let provider = Provider::new("zcode", "ZCode", String::new());
-    let result = collect_harness_with(
-        &provider,
-        10_000,
-        CollectorCmd {
-            program: env!("CARGO_BIN_EXE_tokenwhor-rs").to_string(),
-            args: vec!["--collect".to_string(), "zcode".to_string()],
-        },
-    )
-    .unwrap();
-    assert_eq!(result.id.as_str(), "zcode");
-    assert_eq!(result.name, "ZCode");
-    // the ported collector exits 0 with a valid envelope, so the scan maps it
-    // to a real result — machine state decides `installed`/sessions, but the
-    // process-level failure mappings must never fire for it
-    assert_ne!(
-        result.error.as_deref(),
-        Some("Harness collector process failed")
-    );
-    assert_ne!(
-        result.error.as_deref(),
-        Some("Invalid harness collector result")
-    );
-    assert!(result.coverage.is_some());
 }
 
 #[test]
@@ -213,10 +179,21 @@ fn collectors_and_json_report_match_the_fixture_contract() {
     )
     .unwrap();
 
-    // the goose fixture from backend.test.ts:880-883, as real SQLite
-    std::fs::create_dir_all(root.0.join(".config/goose/sessions")).unwrap();
-    let goose_db =
-        rusqlite::Connection::open(root.0.join(".config/goose/sessions/sessions.db")).unwrap();
+    // Use the current locations of each platform. Legacy paths are checked below.
+    let roaming = root.0.join("test-roaming");
+    let local = root.0.join("test-local");
+    let xdg_data = root.0.join("test-xdg-data");
+    let xdg_config = root.0.join("test-xdg-config");
+    let mut goose_dir = if cfg!(windows) {
+        roaming.join("Block/goose/data")
+    } else if cfg!(target_os = "macos") {
+        root.0.join("Library/Application Support/Block.block.goose")
+    } else {
+        xdg_data.join("goose")
+    };
+    goose_dir.push("sessions");
+    std::fs::create_dir_all(&goose_dir).unwrap();
+    let goose_db = rusqlite::Connection::open(goose_dir.join("sessions.db")).unwrap();
     goose_db
         .execute_batch(
             "CREATE TABLE sessions(id TEXT,name TEXT,working_dir TEXT,provider_name TEXT,
@@ -229,8 +206,24 @@ fn collectors_and_json_report_match_the_fixture_contract() {
     drop(goose_db);
 
     // the crush fixture from backend.test.ts:875-878, as real SQLite
-    std::fs::create_dir_all(root.0.join(".local/share/crush")).unwrap();
-    let crush_db = rusqlite::Connection::open(root.0.join(".local/share/crush/crush.db")).unwrap();
+    let crush_dir = if cfg!(windows) { &local } else { &xdg_data }.join("crush");
+    std::fs::create_dir_all(&crush_dir).unwrap();
+    let project = root.0.join("a Crush project");
+    let project_data = project.join("custom-data");
+    std::fs::create_dir_all(&project_data).unwrap();
+    std::fs::write(
+        crush_dir.join("projects.json"),
+        serde_json::json!({
+            "projects": [
+                { "path": project, "data_dir": "custom-data" },
+                { "path": project, "data_dir": project_data },
+                { "path": root.0.join("deleted-project"), "data_dir": ".crush" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let crush_db = rusqlite::Connection::open(project_data.join("crush.db")).unwrap();
     crush_db
         .execute_batch(
             "CREATE TABLE sessions(id TEXT,title TEXT,parent_session_id TEXT,cost REAL,
@@ -263,7 +256,29 @@ fn collectors_and_json_report_match_the_fixture_contract() {
         serde_json::from_str(include_str!("fixtures/source-files.json")).unwrap();
     for (format, entries) in files.as_object().unwrap() {
         for (name, data) in entries.as_object().unwrap() {
-            let path = root.0.join(name);
+            let path = match name.as_str() {
+                "Library/Application Support/Command Code/app-state.json" if cfg!(windows) => {
+                    roaming.join("Command Code/app-state.json")
+                }
+                "Library/Application Support/Command Code/app-state.json"
+                    if !cfg!(target_os = "macos") =>
+                {
+                    xdg_config.join("Command Code/app-state.json")
+                }
+                "Library/Application Support/Zed/threads/threads.db" if cfg!(windows) => {
+                    local.join("Zed/threads/threads.db")
+                }
+                "Library/Application Support/Zed/threads/threads.db"
+                    if !cfg!(target_os = "macos") =>
+                {
+                    xdg_data.join("zed/threads/threads.db")
+                }
+                ".hermes/state.db" if cfg!(windows) => local.join("hermes/state.db"),
+                ".local/share/opencode/opencode.db" if !cfg!(windows) => {
+                    xdg_data.join("opencode/opencode.db")
+                }
+                _ => root.0.join(name),
+            };
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             match format.as_str() {
                 "sqlite" => {
@@ -287,14 +302,15 @@ fn collectors_and_json_report_match_the_fixture_contract() {
         }
     }
     let isolated = || {
-        let mut command = bin();
+        let mut command = isolated_cli(&root.0);
         command
-            .env_clear()
-            .env("HOME", &root.0)
-            .env("TZ", "UTC")
             .env("TOKENWHOR_DATA_DIR", root.0.join("state"))
-            .env("XDG_DATA_HOME", root.0.join(".local/share"))
-            .env("XDG_CONFIG_HOME", root.0.join(".config"));
+            .env("XDG_CONFIG_HOME", &xdg_config);
+        if cfg!(windows) {
+            command.env("APPDATA", &roaming).env("LOCALAPPDATA", &local);
+        } else {
+            command.env("XDG_DATA_HOME", &xdg_data);
+        }
         command
     };
     let output = isolated()
@@ -340,9 +356,8 @@ fn collectors_and_json_report_match_the_fixture_contract() {
         };
         let raw: tokenwhor_core::types::HarnessResult =
             serde_json::from_value(result_json.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
-        let provider = tokenwhor_harnesses::providers::registry::find_provider(id)
-            .unwrap_or_else(|| panic!("{id} missing from the registry"));
-        let result = tokenwhor_core::normalize::normalize_result(raw, &provider.info);
+        let provider = tokenwhor_core::types::ProviderInfo::new(id, name, &raw.data_path);
+        let result = tokenwhor_core::normalize::normalize_result(raw, &provider);
         assert_eq!(result.id.as_str(), id, "{id}");
         assert_eq!(result.name, name, "{id}");
         assert!(result.error.is_none(), "{id}: {:?}", result.error);
@@ -353,6 +368,9 @@ fn collectors_and_json_report_match_the_fixture_contract() {
             "{id}"
         );
         assert_eq!(result.sessions.len(), 1, "{id}");
+        if id == "crush" {
+            assert_eq!(std::path::Path::new(&result.sessions[0].project), project);
+        }
         assert_eq!(
             tokenwhor_core::types::total_tokens(&result.sessions[0].tokens),
             100,
@@ -368,4 +386,57 @@ fn collectors_and_json_report_match_the_fixture_contract() {
             "{id}"
         );
     }
+}
+
+#[test]
+fn collector_paths_keep_legacy_locations_and_explicit_overrides() {
+    let root = TempDir::new("path-overrides");
+    let probe = |id: &str, command: &mut Command| {
+        let output = command.args(["--collect", id]).output().unwrap();
+        assert!(output.status.success(), "{id}: {:?}", output.stderr);
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let result = &envelope["result"];
+        assert_eq!(result["id"], id);
+        std::path::PathBuf::from(result["dataPath"].as_str().unwrap())
+    };
+
+    let codex_home = root.0.join("codex-native");
+    let codex_override = root.0.join("codex-override");
+    assert_eq!(
+        probe(
+            "codex",
+            isolated_cli(&root.0).env("CODEX_HOME", &codex_home)
+        ),
+        codex_home.join("sessions")
+    );
+    assert_eq!(
+        probe(
+            "codex",
+            isolated_cli(&root.0)
+                .env("CODEX_HOME", &codex_home)
+                .env("CODEX_DATA_DIR", &codex_override)
+        ),
+        codex_override.join("sessions")
+    );
+
+    let legacy_zed = root
+        .0
+        .join("Library/Application Support/Zed/threads/threads.db");
+    std::fs::create_dir_all(legacy_zed.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&legacy_zed).unwrap();
+    assert_eq!(probe("zed", &mut isolated_cli(&root.0)), legacy_zed);
+
+    let legacy_goose = root.0.join(".config/goose/sessions/sessions.db");
+    std::fs::create_dir_all(legacy_goose.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&legacy_goose).unwrap();
+    assert_eq!(probe("goose", &mut isolated_cli(&root.0)), legacy_goose);
+
+    let goose_root = root.0.join("goose-override");
+    assert_eq!(
+        probe(
+            "goose",
+            isolated_cli(&root.0).env("GOOSE_PATH_ROOT", &goose_root)
+        ),
+        goose_root.join("data/sessions/sessions.db")
+    );
 }

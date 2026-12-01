@@ -61,12 +61,7 @@ pub fn run_html(args: &CliArgs) -> Result<(), String> {
             );
             eprintln!("  {}", html::html_summary(&p));
         }
-        None => {
-            use std::io::Write as _;
-            std::io::stdout()
-                .write_all(document.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
+        None => crate::write_stdout(&document)?,
     }
     Ok(())
 }

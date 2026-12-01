@@ -2,6 +2,9 @@
 //! `sync` on a machine with no harness data, `import` from a backup file,
 //! `service` argument handling (never installing a real launchd agent).
 
+mod common;
+
+use common::isolated_cli;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -108,8 +111,7 @@ fn sync_scans_writes_the_summary_and_a_backup() {
     // uninstalled, the merge is empty, and sync still publishes.
     let home = TempDir::new("sync-home");
     let data = TempDir::new("sync-data");
-    let out = bin()
-        .env("HOME", &home.0)
+    let out = isolated_cli(&home.0)
         .env("TOKENWHOR_DATA_DIR", &data.0)
         .arg("sync")
         .output()
@@ -165,12 +167,13 @@ fn service_arguments_match_the_ts_messages() {
     assert_eq!(out.status.code(), Some(2));
     #[cfg(target_os = "macos")]
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: tokenwhor service"));
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     assert!(String::from_utf8_lossy(&out.stdout).contains("add to crontab:"));
+    #[cfg(windows)]
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Windows Task Scheduler"));
     // Status is read-only and exits 0 for any existing launchd state.
     let home = TempDir::new("service-home");
-    let out = bin()
-        .env("HOME", &home.0)
+    let out = isolated_cli(&home.0)
         .arg("service")
         .arg("status")
         .output()
@@ -184,8 +187,16 @@ fn service_arguments_match_the_ts_messages() {
             || stdout.starts_with("not installed\n"),
         "{stdout}"
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     for line in ["add to crontab:", "@reboot ", "0 12 * * * "] {
+        assert!(stdout.contains(line), "{stdout}");
+    }
+    #[cfg(windows)]
+    for line in [
+        "Windows Task Scheduler",
+        "Add arguments: sync",
+        "Trigger: Daily at 12:00",
+    ] {
         assert!(stdout.contains(line), "{stdout}");
     }
 }
@@ -314,9 +325,7 @@ fn headless_enrollment_backfills_history_and_saves_only_the_device_token() {
             .unwrap();
         }
     });
-    let enrolled = bin()
-        .env_clear()
-        .env("HOME", &home.0)
+    let enrolled = isolated_cli(&home.0)
         .env("TOKENWHOR_DATA_DIR", &data.0)
         .env("TOKENWHOR_OWNER_TOKEN", owner_token)
         .args(["cloud", "enroll", "--url", &url, "--name", "fixture-device"])

@@ -1,10 +1,11 @@
 # tokenwhor
 
 Tokenwhor is a local-first Rust CLI for tracking token usage and cost across
-18 AI coding harnesses. Explore interactive charts in the terminal or export
-usage as JSON, an ANSI stats card, or a self-contained HTML report.
+18 AI coding harnesses. Explore usage in the terminal, in the desktop dashboard,
+or from the system tray. Export usage as JSON, an ANSI stats card, or
+a self-contained HTML report.
 
-**First public beta · `0.1.0-beta.1`**
+**Beta · `0.1.0-beta.1`**
 
 ## Install from source
 
@@ -35,6 +36,31 @@ and data coverage.
 
 Run `tokenwhor-rs --help` for the available flags and subcommands.
 
+## Desktop dashboard and tray widget
+
+```sh
+cargo install --locked --path crates/tokenwhor-desktop
+tokenwhor-desktop
+tokenwhor-desktop --menu-bar
+```
+
+The first command after installation opens the dashboard. The second puts the
+stepped mark in the macOS menu bar, Windows notification area, or Linux
+system tray. Click the mark to see this device’s usage. **Inspect** opens the
+selected harness and **Dashboard** opens the overview. Both modes accept
+`--offline`, `--no-history`, `--device`, and `--sources`.
+
+On Linux, the dashboard uses Vulkan with X11 or Wayland. The widget also
+needs a desktop panel that hosts StatusNotifierItem icons, such as KDE Plasma
+or XFCE with the Status Tray plugin. See the [Ubuntu build dependencies](.github/native/install-linux-build-deps.sh).
+On Windows, build with the MSVC Rust toolchain and Windows SDK. If the shader
+compiler is outside your PATH, set `GPUI_FXC_PATH` to the SDK’s `fxc.exe`.
+
+The terminal starts with the last seven days. Press `f` to change the totals
+range, `m` to cycle graph metrics, and `x` to cycle token sources. Press `p`
+to cycle chart and emblem textures, or set `TOKENWHOR_PATTERN=bayer` or
+`TOKENWHOR_PATTERN=radial` before launching either binary.
+
 ## Supported sources
 
 Amp, Claude Code, Cline, Codebuff, Codex CLI, Command Code, Crush, Droid
@@ -47,8 +73,9 @@ where pricing is known. The dashboard flags gaps in coverage.
 
 The viewer retains usage observations in SQLite so totals can survive source
 log pruning. The database is at
-`~/Library/Application Support/tokenwhor-rs/history-v2.sqlite` on macOS and
-`${XDG_DATA_HOME:-$HOME/.local/share}/tokenwhor-rs/history-v2.sqlite` on Linux.
+`~/Library/Application Support/tokenwhor-rs/history-v2.sqlite` on macOS,
+`${XDG_DATA_HOME:-$HOME/.local/share}/tokenwhor-rs/history-v2.sqlite` on Linux,
+and `%APPDATA%\tokenwhor-rs\history-v2.sqlite` on Windows.
 Set `TOKENWHOR_DATA_DIR` to choose a different location. Use `--offline` to
 keep local and cached history without cloud requests, or `--no-history` for a
 live scan without retained history or cloud sync.

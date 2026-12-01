@@ -98,10 +98,17 @@ const LISTS: &[&str] = &["models", "projects", "sessions"];
 /// in display order: this view's keys first, then the common ones
 /// (shell.ts:53)
 pub const STATUS_HINTS: &[StatusHint] = &[
-    s_scoped("[ ]", "graph", false, 1, &["graphs"]),
-    s_scoped("\u{2190}\u{2192}", "day", false, 1, &["graphs"]),
-    s_scoped("j/k", "row", false, 1, &["home"]),
-    s_scoped("\u{23ce}", "open", false, 1, &["home"]),
+    s_scoped("[ ]", "plot", false, 1, &["graphs"]),
+    s_scoped("m", "metric", false, 1, &["graphs"]),
+    s_scoped(
+        "\u{2190}\u{2192}",
+        "day",
+        false,
+        1,
+        &["home", "graphs", "harnesses", "flex"],
+    ),
+    s_scoped("j/k", "harness", false, 1, &["home", "harnesses"]),
+    s_scoped("\u{23ce}", "inspect", false, 1, &["home", "harnesses"]),
     s_scoped("j/k", "scroll", false, 1, LISTS),
     s_scoped("s", "sort", false, 1, &["models", "sessions"]),
     s_scoped(
@@ -678,11 +685,11 @@ mod tests {
                 .map(|(k, l)| format!("{k} {l}"))
                 .collect()
         };
-        assert!(labels("home").contains(&"\u{23ce} open".to_string()));
-        assert!(labels("home").contains(&"j/k row".to_string()));
-        assert!(labels("graphs").contains(&"[ ] graph".to_string()));
+        assert!(labels("home").contains(&"\u{23ce} inspect".to_string()));
+        assert!(labels("home").contains(&"j/k harness".to_string()));
+        assert!(labels("graphs").contains(&"[ ] plot".to_string()));
         assert!(labels("graphs").contains(&"\u{2190}\u{2192} day".to_string()));
-        assert!(!labels("graphs").contains(&"\u{23ce} open".to_string()));
+        assert!(!labels("graphs").contains(&"\u{23ce} inspect".to_string()));
         assert!(labels("models").contains(&"s sort".to_string()));
         assert!(!labels("projects").contains(&"s sort".to_string()));
         assert!(!labels("health").contains(&"/ filter".to_string()));

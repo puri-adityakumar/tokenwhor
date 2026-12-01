@@ -79,6 +79,7 @@ fn fixture(failed: bool) -> Vec<HarnessResult> {
 
 fn app_at(level: u8, failed: bool) -> App {
     let mut app = App::new(&CliArgs::default(), level);
+    app.range_idx = 2; // The fixture deliberately contains retained history.
     app.apply_scan(Ok(LoadedHistory::from_local(
         fixture(failed),
         HostedInfo::off(),
@@ -145,6 +146,7 @@ fn rich_fixture(failed: bool) -> Vec<HarnessResult> {
 
 fn rich_app(failed: bool) -> App {
     let mut app = App::new(&CliArgs::default(), 3);
+    app.range_idx = 2; // The fixture deliberately contains retained history.
     app.apply_scan(Ok(LoadedHistory::from_local(
         rich_fixture(failed),
         HostedInfo::off(),
@@ -310,6 +312,7 @@ fn the_special_screens_fit_too() {
     let screen = app.screen(80, ROWS);
     assert_lines_fit(screen.full.as_ref().expect("scanning"), 80, "scanning @80");
     let mut app = App::new(&CliArgs::default(), 3);
+    app.range_idx = 2; // The fixture deliberately contains retained history.
     app.apply_scan(Err("boom".to_string()));
     let screen = app.screen(80, ROWS);
     assert_lines_fit(
@@ -538,6 +541,7 @@ fn the_sessions_view_renders_newest_first_with_the_page_counter() {
     oldest_last.started_at = 1_000_000_000_000;
     oldest_last.last_active_at = 1_000_000_000_000 + 60_000;
     sessions.push(oldest_last);
+    app.range_idx = 2; // The fixture deliberately contains retained history.
     app.apply_scan(Ok(LoadedHistory::from_local(
         vec![r(sessions, "codex")],
         HostedInfo::off(),
@@ -619,6 +623,7 @@ fn small_health_view_shows_retry_path_and_offline_sync_status() {
     });
     let mut loaded = LoadedHistory::from_local(vec![failed], hosted);
     loaded.source_health[0].last_successful_scan_at = Some(1_750_000_000_000);
+    app.range_idx = 2; // The fixture deliberately contains retained history.
     app.apply_scan(Ok(loaded));
     app.tab = "health";
     with_rows_at(60, 20, &mut app, |rows| {
@@ -649,6 +654,7 @@ fn the_health_view_hides_the_day_attribution_section_when_days_are_exact() {
         exact: None,
     }]);
     let mut app = App::new(&CliArgs::default(), 3);
+    app.range_idx = 2; // The fixture deliberately contains retained history.
     app.apply_scan(Ok(LoadedHistory::from_local(
         vec![r(vec![session], "codex")],
         HostedInfo::off(),
@@ -722,8 +728,8 @@ fn the_footer_only_advertises_keys_that_do_something_on_the_current_view() {
     app.tab = "graphs";
     with_rows(160, &mut app, |rows| {
         let text = rows.join("\n");
-        assert!(text.contains("G1 STACKED DAILY"), "{text}");
-        assert!(text.contains("INSPECTOR"), "{text}");
+        assert!(text.contains("Daily tokens"), "{text}");
+        assert!(text.contains("Day inspector"), "{text}");
     });
 }
 
@@ -754,6 +760,7 @@ fn pricing_and_attribution_fit_at_both_audit_sizes() {
     sessions.push(missing);
 
     let mut app = App::new(&CliArgs::default(), 3);
+    app.range_idx = 2; // The fixture deliberately contains retained history.
     app.apply_scan(Ok(LoadedHistory::from_local(fixture, HostedInfo::off())));
     for (width, height) in [(60, 20), (100, 30)] {
         for (tab, expected) in [
@@ -762,7 +769,7 @@ fn pricing_and_attribution_fit_at_both_audit_sizes() {
                 vec![
                     "$2.50+ (known floor)",
                     "1.50M tokens unpriced (17.6%)",
-                    "▸ codex",
+                    "▸ ◈ codex",
                 ],
             ),
             (
@@ -823,6 +830,7 @@ fn both_audit_sizes_can_scroll_to_the_last_session_and_model() {
         })
         .collect();
     let mut app = App::new(&CliArgs::default(), 3);
+    app.range_idx = 2; // The fixture deliberately contains retained history.
     app.apply_scan(Ok(LoadedHistory::from_local(
         vec![r(sessions, "codex")],
         HostedInfo::off(),

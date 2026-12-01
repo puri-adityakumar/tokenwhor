@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Explore token usage in the native desktop dashboard or open a harness from
+  the compact tray widget. Both use the same collection and history as the CLI.
+- Switch between Bayer and radial patterns in the terminal dashboard and
+  explore daily usage by harness using its keyboard controls.
+
 ## [0.1.0-beta.1]
 
 First public beta of the Rust CLI.

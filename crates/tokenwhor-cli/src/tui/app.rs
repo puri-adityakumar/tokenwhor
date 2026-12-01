@@ -2,6 +2,8 @@
 //! redesign of `App.tsx` — read-only, fed by the same scan pipeline and
 //! [`StatsSnapshot`] the headless CLI uses.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -11,13 +13,17 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::{Frame, Terminal};
-use tokenwhor_core::aggregate::Aggregate;
+use tokenwhor_core::aggregate::{Aggregate, aggregate};
 use tokenwhor_core::types::{HarnessId, HarnessResult, SessionUsage};
 
 use crate::cli::CliArgs;
 use crate::color as color_flags;
+use tokenwhor_app::dashboard::{
+    HarnessRow, Metric, Pattern, Plot, WEEK, Week, harness_rows, known_cost,
+};
 use tokenwhor_app::load::{HostedInfo, LoadedHistory, SourceHealth, load_with_history};
-use tokenwhor_app::snapshot_from_harnesses;
+use tokenwhor_app::sessions_for_range;
+use tokenwhor_core::format::fmt_tokens;
 
 use super::footer::{HINTS, Hint, footer_at};
 use super::shell::{SIDEBAR_WIDTH, has_sidebar, main_width, status_bar_at};
@@ -30,11 +36,10 @@ use super::views::chrome::{
     placeholder_lines, scan_error_lines, scanning_lines, sidebar_lines, status_bar_line,
     status_input, tab_bar, widen_lines,
 };
+use super::views::dashboard::UsageView;
 use super::views::flex::flex_lines;
-use super::views::harnesses::harnesses_lines;
 use super::views::health::{health_lines, health_status_lines};
 use super::views::models::models_lines;
-use super::views::overview::overview_lines;
 use super::views::projects::projects_lines;
 use super::views::providers::providers_lines;
 use super::views::sessions::sessions_lines;
@@ -68,7 +73,54 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(30);
 enum Msg {
     Key(crossterm::event::KeyEvent),
     Resize,
-    Scanned(Box<Result<LoadedHistory, String>>),
+    Scanned(Box<Result<PreparedScan, String>>),
+}
+
+struct PreparedScan {
+    loaded: LoadedHistory,
+    at: i64,
+    ranges: BTreeMap<Option<u64>, RangeData>,
+}
+
+struct RangeData {
+    aggregate: Aggregate,
+    sessions: Vec<SessionUsage>,
+    rows: Vec<HarnessRow>,
+    week: Week,
+}
+
+impl PreparedScan {
+    fn new(loaded: LoadedHistory, days: Option<u64>) -> Self {
+        let at = tokenwhor_core::normalize::now_ms();
+        let sessions: Vec<_> = loaded
+            .harnesses
+            .iter()
+            .flat_map(|h| &h.sessions)
+            .cloned()
+            .collect();
+        let mut ranges = BTreeMap::new();
+        for days in [Some(7), Some(30), days].into_iter().flatten() {
+            ranges.entry(Some(days)).or_insert_with(|| {
+                RangeData::new(sessions_for_range(&sessions, days, at), &loaded, at)
+            });
+        }
+        ranges.insert(None, RangeData::new(sessions, &loaded, at));
+        Self { loaded, at, ranges }
+    }
+}
+
+impl RangeData {
+    fn new(sessions: Vec<SessionUsage>, loaded: &LoadedHistory, at: i64) -> Self {
+        let aggregate = aggregate(&sessions);
+        let rows = harness_rows(&aggregate, &loaded.harnesses);
+        let week = Week::new(&aggregate, &rows, at);
+        Self {
+            aggregate,
+            sessions,
+            rows,
+            week,
+        }
+    }
 }
 
 pub(super) struct TerminalGuard;
@@ -111,6 +163,19 @@ pub struct App {
     pub scroll: usize,
     pub graph_mode: usize,
     pub graph_day_back: usize,
+    pub graph_metric: Metric,
+    pub graph_plot: Plot,
+    pub pattern: Pattern,
+    graph_source: Option<HarnessId>,
+    legacy_graph: bool,
+    harness_index: usize,
+    range_cache: BTreeMap<Option<u64>, RangeData>,
+    loaded_range: Option<u64>,
+    requested_days: Option<u64>,
+    rows: Vec<HarnessRow>,
+    week: Option<Week>,
+    copy_summary: bool,
+    copied: bool,
     pub help: bool,
     pub watch: bool,
     pub active_only: bool,
@@ -147,11 +212,29 @@ impl App {
             // `harnesses.is_none()`, not on this flag
             scanning: false,
             tab: DEFAULT_TAB,
-            range_idx: 2, // 'all', like the TS initial state
-            sort_idx: 0,  // 'recent', like the TS initial state
+            range_idx: match args.days {
+                Some(7) => 0,
+                Some(30) => 1,
+                Some(_) => 3,
+                None => 0,
+            },
+            sort_idx: 0, // 'recent', like the TS initial state
             scroll: 0,
             graph_mode: 0,
             graph_day_back: 0,
+            graph_metric: Metric::Tokens,
+            graph_plot: Plot::Stacked,
+            pattern: Pattern::startup(),
+            graph_source: None,
+            legacy_graph: false,
+            harness_index: 0,
+            range_cache: BTreeMap::new(),
+            loaded_range: None,
+            requested_days: args.days.filter(|days| !matches!(days, 7 | 30)),
+            rows: Vec::new(),
+            week: None,
+            copy_summary: false,
+            copied: false,
             help: false,
             watch: args.watch,
             active_only: false,
@@ -181,45 +264,75 @@ impl App {
         live_hints(HINTS, &self.live_tabs)
     }
 
-    pub fn recompute(&mut self) {
-        let Some(harnesses) = &self.harnesses else {
-            return;
-        };
-        let days = RANGES[self.range_idx].1;
-        match snapshot_from_harnesses(
-            harnesses.clone(),
-            days,
-            self.scanned_at_ms,
-            self.hosted.clone(),
-        ) {
-            Ok(snapshot) => {
-                self.graph_day_back = self
-                    .graph_day_back
-                    .min(snapshot.aggregate.by_day.len().saturating_sub(1));
-                self.agg = Some(snapshot.aggregate);
-                self.sessions = snapshot.sessions;
-            }
-            Err(_) => {
-                // the only error path is days == 0, which the ranges cannot
-                // produce; keep the previous aggregate rather than blanking
-            }
-        }
+    fn selected_range(&self) -> Option<u64> {
+        RANGES
+            .get(self.range_idx)
+            .map_or(self.requested_days, |range| range.1)
     }
 
-    fn shown_harnesses(&self) -> Vec<HarnessResult> {
-        let harnesses = self.harnesses.clone().unwrap_or_default();
-        if self.active_only {
-            harnesses
-                .into_iter()
-                .filter(|h| !h.sessions.is_empty())
-                .collect()
+    fn show_range(&mut self) {
+        let days = self.selected_range();
+        let Some(next) = self.range_cache.remove(&days) else {
+            return;
+        };
+        if let (Some(aggregate), Some(week)) = (self.agg.take(), self.week.take()) {
+            self.range_cache.insert(
+                self.loaded_range,
+                RangeData {
+                    aggregate,
+                    sessions: std::mem::take(&mut self.sessions),
+                    rows: std::mem::take(&mut self.rows),
+                    week,
+                },
+            );
+        }
+        self.loaded_range = days;
+        self.agg = Some(next.aggregate);
+        self.sessions = next.sessions;
+        self.rows = next.rows;
+        self.week = Some(next.week);
+        self.harness_index = self.harness_index.min(self.rows.len().saturating_sub(1));
+    }
+
+    fn graph_source(&self) -> Option<usize> {
+        self.graph_source
+            .as_ref()
+            .and_then(|id| self.rows.iter().position(|row| &row.id == id))
+    }
+
+    fn week_summary(&self) -> Option<String> {
+        let week = self.range_cache.get(&Some(7));
+        let (agg, label) = if self.loaded_range == Some(7) {
+            (self.agg.as_ref()?, self.week.as_ref()?.label())
         } else {
-            harnesses
+            let week = week?;
+            (&week.aggregate, week.week.label())
+        };
+        Some(format!(
+            "{} tokens · {} sessions · {} known cost · {label}",
+            fmt_tokens(agg.grand_total as f64),
+            agg.session_count,
+            known_cost(agg.total_cost_usd, agg.total_cost_has_unknown)
+        ))
+    }
+
+    fn shown_harnesses(&self) -> Cow<'_, [HarnessResult]> {
+        let harnesses = self.harnesses.as_deref().unwrap_or_default();
+        if self.active_only {
+            Cow::Owned(
+                harnesses
+                    .iter()
+                    .filter(|h| !h.sessions.is_empty())
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(harnesses)
         }
     }
 
     pub fn window_label(&self, agg: &Aggregate) -> String {
-        match RANGES[self.range_idx].1 {
+        match self.selected_range() {
             Some(days) => format!("{days}d"),
             None => format!("all \u{b7} {}d", agg.by_day.len()),
         }
@@ -236,33 +349,40 @@ impl App {
         let device = self.device.clone();
         let timeout = self.scan_timeout_ms;
         let tx = tx.clone();
+        let days = self.requested_days;
         std::thread::spawn(move || {
-            let result = load_with_history(only.as_deref(), offline, no_history, timeout, &device);
+            let result = load_with_history(only.as_deref(), offline, no_history, timeout, &device)
+                .map(|loaded| PreparedScan::new(loaded, days));
             let _ = tx.send(Msg::Scanned(Box::new(result)));
         });
     }
 
     pub fn apply_scan(&mut self, result: Result<LoadedHistory, String>) {
+        self.apply_prepared(result.map(|loaded| PreparedScan::new(loaded, self.requested_days)));
+    }
+
+    fn apply_prepared(&mut self, result: Result<PreparedScan, String>) {
         self.scanning = false;
         match result {
-            Ok(mut loaded) => {
+            Ok(PreparedScan {
+                mut loaded,
+                at,
+                ranges,
+            }) => {
                 loaded.keep_previous_scan_times(&self.source_health);
                 self.harnesses = Some(loaded.harnesses);
                 self.hosted = loaded.hosted;
                 self.source_health = loaded.source_health;
-                self.scanned_at_ms = tokenwhor_core::normalize::now_ms();
+                self.scanned_at_ms = at;
+                self.range_cache = ranges;
+                self.agg = None;
+                self.week = None;
                 self.scan_error = None;
                 self.last_refresh = Some(chrono::Local::now().format("%H:%M").to_string());
-                self.recompute();
+                self.show_range();
             }
             Err(err) => self.scan_error = Some(err),
         }
-    }
-
-    pub fn total_lines(&self) -> Option<(Aggregate, Vec<SessionUsage>, Vec<HarnessResult>)> {
-        let agg = self.agg.clone()?;
-        let sessions = self.sessions.clone();
-        Some((agg, sessions, self.shown_harnesses()))
     }
 }
 
@@ -289,10 +409,12 @@ fn handle_key(app: &mut App, key: crossterm::event::KeyEvent, tx: &mpsc::Sender<
             KeyCode::Esc => {
                 app.filter.clear();
                 app.typing = false;
+                app.scroll = 0;
             }
             KeyCode::Enter => app.typing = false,
             KeyCode::Backspace | KeyCode::Delete => {
                 app.filter.pop();
+                app.scroll = 0;
             }
             KeyCode::Char(c)
                 if !key
@@ -303,6 +425,7 @@ fn handle_key(app: &mut App, key: crossterm::event::KeyEvent, tx: &mpsc::Sender<
                 let chunk = sanitize_filter_chunk(&c.to_string());
                 if app.filter.chars().count() + chunk.chars().count() <= 120 {
                     app.filter.push_str(&chunk);
+                    app.scroll = 0;
                 }
             }
             _ => {}
@@ -335,31 +458,70 @@ fn handle_key(app: &mut App, key: crossterm::event::KeyEvent, tx: &mpsc::Sender<
             app.theme_id = next;
             save_theme_in(&tokenwhor_store::data_dir(), next);
         }
-        KeyCode::Char('/') => app.typing = true,
+        KeyCode::Char('/') => {
+            if !matches!(app.tab, "providers" | "models" | "projects" | "sessions") {
+                app.tab = "sessions";
+                app.scroll = 0;
+            }
+            app.typing = true;
+        }
         KeyCode::Esc => {
             if app.help {
                 app.help = false;
             }
             app.filter.clear();
         }
+        KeyCode::Char('p') => app.pattern = app.pattern.next(),
+        KeyCode::Char('v') if app.tab == "graphs" => {
+            app.legacy_graph = !app.legacy_graph;
+            app.graph_day_back = 0;
+        }
+        KeyCode::Char('m') if app.tab == "graphs" && !app.help && !app.legacy_graph => {
+            app.graph_metric = app.graph_metric.next();
+            app.graph_source = None;
+            if app.graph_metric != Metric::Tokens && app.graph_plot == Plot::Stacked {
+                app.graph_plot = Plot::Columns;
+            }
+        }
+        KeyCode::Char('x')
+            if app.tab == "graphs"
+                && !app.help
+                && !app.legacy_graph
+                && app.graph_metric == Metric::Tokens =>
+        {
+            let next = app.graph_source().map_or(0, |i| i + 1);
+            app.graph_source = app.rows.get(next).map(|row| row.id.clone());
+            if app.graph_source.is_some() && app.graph_plot == Plot::Stacked {
+                app.graph_plot = Plot::Trace;
+            }
+        }
         KeyCode::Char('[' | ']') if app.tab == "graphs" && !app.help => {
-            let count = super::views::graphs::MODE_COUNT;
-            let step = if key.code == KeyCode::Char(']') {
-                1
+            let forward = key.code == KeyCode::Char(']');
+            if app.legacy_graph {
+                let count = super::views::graphs::MODE_COUNT;
+                app.graph_mode = (app.graph_mode + if forward { 1 } else { count - 1 }) % count;
             } else {
-                count - 1
+                app.graph_plot = app.graph_plot.step(
+                    if forward { 1 } else { -1 },
+                    app.graph_metric == Metric::Tokens && app.graph_source().is_none(),
+                );
+            }
+        }
+        KeyCode::Left | KeyCode::Right
+            if matches!(app.tab, "home" | "graphs" | "harnesses" | "flex") && !app.help =>
+        {
+            let max = if app.legacy_graph && app.tab == "graphs" {
+                app.agg
+                    .as_ref()
+                    .map_or(0, |a| a.by_day.len().saturating_sub(1))
+            } else {
+                WEEK - 1
             };
-            app.graph_mode = (app.graph_mode + step) % count;
-        }
-        KeyCode::Left if app.tab == "graphs" && !app.help => {
-            let max = app
-                .agg
-                .as_ref()
-                .map_or(0, |a| a.by_day.len().saturating_sub(1));
-            app.graph_day_back = app.graph_day_back.saturating_add(1).min(max);
-        }
-        KeyCode::Right if app.tab == "graphs" && !app.help => {
-            app.graph_day_back = app.graph_day_back.saturating_sub(1);
+            app.graph_day_back = if key.code == KeyCode::Left {
+                app.graph_day_back.saturating_add(1).min(max)
+            } else {
+                app.graph_day_back.saturating_sub(1)
+            };
         }
         KeyCode::Tab | KeyCode::Char(']') => {
             let i = TABS.iter().position(|t| *t == app.tab).unwrap_or(0);
@@ -373,7 +535,30 @@ fn handle_key(app: &mut App, key: crossterm::event::KeyEvent, tx: &mpsc::Sender<
         }
         KeyCode::Enter if app.tab == "home" => {
             app.tab = "harnesses";
+            app.harness_index = app
+                .scroll
+                .checked_rem(app.rows.len().min(3))
+                .unwrap_or_default();
             app.scroll = 0;
+        }
+        KeyCode::Enter if app.tab == "harnesses" && !app.help => {
+            if let Some(row) = app.rows.get(app.harness_index) {
+                app.graph_source = Some(row.id.clone());
+                app.graph_metric = Metric::Tokens;
+                app.graph_plot = Plot::Trace;
+                app.legacy_graph = false;
+                app.tab = "graphs";
+            }
+        }
+        KeyCode::Char('c') if app.tab == "flex" => app.copy_summary = true,
+        KeyCode::Down | KeyCode::Char('j') if app.tab == "harnesses" => {
+            app.harness_index = app
+                .harness_index
+                .saturating_add(1)
+                .min(app.rows.len().saturating_sub(1));
+        }
+        KeyCode::Up | KeyCode::Char('k') if app.tab == "harnesses" => {
+            app.harness_index = app.harness_index.saturating_sub(1);
         }
         KeyCode::Char(c @ '1'..='9') => {
             let n = c as usize - '0' as usize;
@@ -383,10 +568,9 @@ fn handle_key(app: &mut App, key: crossterm::event::KeyEvent, tx: &mpsc::Sender<
             }
         }
         KeyCode::Char('f') => {
-            app.range_idx = (app.range_idx + 1) % RANGES.len();
-            // the aggregate must follow the range: the TS app recomputes it in
-            // the same memo that clips the sessions (App.tsx `data`)
-            app.recompute();
+            app.range_idx =
+                (app.range_idx + 1) % (RANGES.len() + usize::from(app.requested_days.is_some()));
+            app.show_range();
         }
         KeyCode::Char('s') => {
             // models fold 'recent' onto 'tokens', so cycling into 'recent'
@@ -401,6 +585,10 @@ fn handle_key(app: &mut App, key: crossterm::event::KeyEvent, tx: &mpsc::Sender<
         }
         KeyCode::Down | KeyCode::Char('j') => app.scroll = app.scroll.saturating_add(1),
         KeyCode::Up | KeyCode::Char('k') => app.scroll = app.scroll.saturating_sub(1),
+        KeyCode::Char('g') if app.tab == "harnesses" => app.harness_index = 0,
+        KeyCode::Char('G') if app.tab == "harnesses" => {
+            app.harness_index = app.rows.len().saturating_sub(1)
+        }
         KeyCode::Char('g') => app.scroll = 0,
         KeyCode::Char('G') => app.scroll = usize::MAX / 2,
         _ => {}
@@ -472,7 +660,7 @@ impl App {
                 ..empty
             };
         }
-        let Some((agg, sessions, shown)) = self.total_lines() else {
+        let (Some(agg), Some(week)) = (&self.agg, &self.week) else {
             return empty;
         };
         let failed = failed_count(self.harnesses.as_deref().unwrap_or(&[]));
@@ -483,6 +671,12 @@ impl App {
         let view_height =
             usize::from(height).saturating_sub(chrome_height + usize::from(filter.is_some()));
 
+        let window_label = self.window_label(agg);
+        let range = if self.selected_range() == Some(7) {
+            week.label()
+        } else {
+            window_label.clone()
+        };
         let view_lines: Vec<Line<'static>> = if self.help {
             help_lines(view_width, &theme)
         } else {
@@ -493,17 +687,21 @@ impl App {
                 "cost" => Sort::Cost,
                 _ => Sort::Recent,
             };
+            let usage = UsageView {
+                agg,
+                week,
+                rows: &self.rows,
+                day: WEEK - 1 - self.graph_day_back.min(WEEK - 1),
+                theme: &theme,
+                pattern: self.pattern,
+                width: view_width,
+                height: view_height,
+                failed,
+                range: &range,
+            };
             match self.tab {
-                "home" => overview_lines(
-                    &theme,
-                    &agg,
-                    &shown,
-                    failed,
-                    view_width,
-                    view_height,
-                    self.scroll,
-                ),
-                "graphs" => super::views::graphs::graph_lines(
+                "home" => usage.overview(self.scroll),
+                "graphs" if self.legacy_graph => super::views::graphs::graph_lines(
                     &agg.by_day,
                     self.graph_mode,
                     self.graph_day_back,
@@ -512,11 +710,12 @@ impl App {
                     failed,
                     &theme,
                 ),
-                "harnesses" => harnesses_lines(&theme, &agg, &shown, failed, view_width),
-                "providers" => providers_lines(&theme, &agg, failed, view_width, &self.filter),
+                "graphs" => usage.graphs(self.graph_metric, self.graph_source(), self.graph_plot),
+                "harnesses" => usage.harnesses(self.harness_index),
+                "providers" => providers_lines(&theme, agg, failed, view_width, &self.filter),
                 "models" => models_lines(
                     &theme,
-                    &agg,
+                    agg,
                     failed,
                     (view_width, view_height),
                     self.scroll,
@@ -528,11 +727,11 @@ impl App {
                     },
                 ),
                 "projects" => {
-                    projects_lines(&theme, &agg, failed, view_width, self.scroll, &self.filter)
+                    projects_lines(&theme, agg, failed, view_width, self.scroll, &self.filter)
                 }
                 "sessions" => sessions_lines(
                     &theme,
-                    &sessions,
+                    &self.sessions,
                     failed,
                     (view_width, view_height),
                     self.scroll,
@@ -550,22 +749,32 @@ impl App {
                     );
                     lines.extend(health_lines(
                         &theme,
-                        &shown,
+                        &self.shown_harnesses(),
                         &self.source_health,
-                        &agg,
+                        agg,
                         failed,
                         view_width,
                     ));
                     lines
                 }
-                "flex" => flex_lines(
-                    &theme,
-                    &agg,
-                    &sessions,
-                    &shown,
-                    view_width,
-                    self.scanned_at_ms,
-                ),
+                "flex" => {
+                    let mut lines = usage.flex_chart();
+                    if self.copied {
+                        lines.push(Line::styled(
+                            "Weekly summary copied",
+                            theme.style(super::theme::Role::Accent),
+                        ));
+                    }
+                    lines.extend(flex_lines(
+                        &theme,
+                        agg,
+                        &self.sessions,
+                        &self.shown_harnesses(),
+                        view_width,
+                        self.scanned_at_ms,
+                    ));
+                    lines
+                }
                 other => placeholder_lines(other, view_width, failed, &theme),
             }
         };
@@ -576,9 +785,7 @@ impl App {
             "health" if !self.help => self
                 .scroll
                 .min(view_lines.len().saturating_sub(view_height)),
-            "harnesses" | "providers" if !self.help => {
-                self.scroll.min(view_lines.len().saturating_sub(1))
-            }
+            "providers" if !self.help => self.scroll.min(view_lines.len().saturating_sub(1)),
             _ => 0,
         };
 
@@ -589,7 +796,6 @@ impl App {
         } else {
             self.tab
         };
-        let window_label = self.window_label(&agg);
         let cloud_status = cloud_status(&self.hosted);
 
         if wide {
@@ -611,7 +817,7 @@ impl App {
             );
             Screen {
                 wide: true,
-                sidebar: sidebar_lines(&theme, self.tab, failed),
+                sidebar: sidebar_lines(&theme, self.tab, failed, self.no_history),
                 view: view_lines,
                 view_scroll,
                 filter,
@@ -623,7 +829,7 @@ impl App {
                 ..empty
             }
         } else {
-            let header = compact_header(&theme, RANGES[self.range_idx].0, self.watch, failed);
+            let header = compact_header(&theme, &window_label, self.watch, failed);
             let tab_layout: TabBarLayout =
                 tab_bar_at(width, self.tab, if self.help { 2 } else { 0 });
             let footer = footer_at(
@@ -859,7 +1065,7 @@ pub fn run(args: &super::super::cli::CliArgs, argv: &[String]) -> Result<(), Str
             }
             Ok(Msg::Resize) => {}
             Ok(Msg::Scanned(result)) => {
-                app.apply_scan(*result);
+                app.apply_prepared(*result);
                 last_scan = Instant::now();
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -869,9 +1075,21 @@ pub fn run(args: &super::super::cli::CliArgs, argv: &[String]) -> Result<(), Str
                 if app.watch && !app.scanning && last_scan.elapsed() >= WATCH_INTERVAL {
                     app.scan(&tx);
                     last_scan = Instant::now();
+                } else if !app.scanning {
+                    continue;
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break Err("event loop closed".to_string()),
+        }
+        if std::mem::take(&mut app.copy_summary)
+            && let Some(summary) = app.week_summary()
+        {
+            use crossterm::ExecutableCommand as _;
+            app.copied = io::stdout()
+                .execute(crossterm::clipboard::CopyToClipboard::to_clipboard_from(
+                    summary,
+                ))
+                .is_ok();
         }
         if terminal.draw(|f| paint(f, &mut app)).is_err() {
             break Err("render failed".to_string());
@@ -955,7 +1173,7 @@ mod tests {
         let Msg::Scanned(result) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
             panic!("expected scan result");
         };
-        app.apply_scan(*result);
+        app.apply_prepared(*result);
         assert!(!app.scanning);
         assert!(app.scan_error.is_none());
         assert_eq!(app.hosted.selected_device, "this");
@@ -975,15 +1193,15 @@ mod tests {
             assert!(handle_key(&mut app, key(code), &tx));
         }
         assert_eq!(
-            (app.tab, app.graph_mode, app.graph_day_back),
-            ("graphs", 7, 1)
+            (app.tab, app.graph_plot, app.graph_day_back),
+            ("graphs", Plot::Columns, 1)
         );
         for code in [KeyCode::Char(']'), KeyCode::Right, KeyCode::Right] {
             assert!(handle_key(&mut app, key(code), &tx));
         }
         assert_eq!(
-            (app.tab, app.graph_mode, app.graph_day_back),
-            ("graphs", 0, 0)
+            (app.tab, app.graph_plot, app.graph_day_back),
+            ("graphs", Plot::Stacked, 0)
         );
         assert!(handle_key(&mut app, key(KeyCode::Tab), &tx));
         assert_eq!(app.tab, "harnesses");
@@ -1005,11 +1223,12 @@ mod tests {
             vec![r(vec![fresh], "zcode"), r_with(vec![old], "codex", |_| {})],
             HostedInfo::off(),
         )));
-        assert_eq!(app.range_idx, 2, "starts on 'all'");
-        let all_total = app.agg.as_ref().unwrap().grand_total;
-        assert_eq!(all_total, 7_000_000);
-
+        assert_eq!(app.range_idx, 0, "starts at seven days");
         let (tx, _rx) = mpsc::channel();
+        for _ in 0..2 {
+            assert!(handle_key(&mut app, key(KeyCode::Char('f')), &tx));
+        }
+        assert_eq!(app.agg.as_ref().unwrap().grand_total, 7_000_000);
         assert!(handle_key(&mut app, key(KeyCode::Char('f')), &tx));
         assert_eq!(app.range_idx, 0, "all -> 7d");
         // the snapshot is RE-DERIVED through the same pipeline the CLI uses:
