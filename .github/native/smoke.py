@@ -108,6 +108,7 @@ def check_tui(binary, env, evidence, timings):
         terminal = pexpect.spawn(
             str(binary), SOURCES, env=env, dimensions=(38, 120), encoding="utf-8",
         )
+        terminal.delaybeforesend = None
 
         def read():
             try:
@@ -131,6 +132,9 @@ def check_tui(binary, env, evidence, timings):
             chunks.put(None)
 
     screen = pyte.Screen(120, 38)
+    if not WINDOWS:
+        # Respond to Crossterm's cursor-position query as a real terminal does.
+        screen.write_process_input = send
     stream = pyte.Stream(screen)
     reader = threading.Thread(target=receive, daemon=True)
     reader.start()
