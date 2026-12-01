@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: tokenwhor_test
+          POSTGRES_USER: tokenwhor_test
+          POSTGRES_PASSWORD: fixture-only-ci-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tokenwhor_test -d tokenwhor_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --locked --workspace
+      - name: Postgres sync contract
+        env:
+          TOKENWHOR_ISOLATED_TEST_DATABASE_URL: postgres://tokenwhor_test:fixture-only-ci-password@127.0.0.1:5432/tokenwhor_test?sslmode=disable
+        run: cargo test --locked -p tokenwhor-server --test postgres_contract -- --ignored

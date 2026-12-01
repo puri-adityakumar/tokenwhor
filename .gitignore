@@ -1,0 +1,27 @@
+# Reference material — local only, never part of the Rust project
+/reference/
+
+# ZCode workflow state — local only
+/.zcode/
+
+# Rust
+/target/
+**/*.rs.bk
+
+# macOS
+.DS_Store
+
+# Env
+.env
+.env.*
+
+# Local usage, shareable reports and device credentials
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+cloud-device.json
+backup/local.json
+usage.html
+usage.json
+sync.log

@@ -1,0 +1,17 @@
+# Changelog
+
+## [0.1.0-beta.1]
+
+First public beta of the Rust CLI.
+
+- Track usage and cost across 18 coding harnesses. Browse interactive terminal
+  charts and scan health, or export JSON, an ANSI card, or a standalone HTML
+  report.
+- Retain history in local SQLite and import legacy SQLite history or JSON backups.
+  Schedule refreshes with launchd on macOS.
+- Use interactive setup to start locally, choose sources, or connect a device.
+- Optionally self-host the Rust/PostgreSQL sync service for per-device and
+  combined totals, offline caching, and public aggregate JSON and SVG cards.
+- Build with Rust 1.89 or later. The installed command is `tokenwhor-rs`.
+
+[0.1.0-beta.1]: https://github.com/puri-adityakumar/tokenwhor/releases/tag/v0.1.0-beta.1

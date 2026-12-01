@@ -1,0 +1,27 @@
+[package]
+name = "tokenwhor-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure domain layer for tokenwhor: types, normalize, aggregate, format, history-merge, quota. No I/O."
+
+[dependencies]
+# Core is pure by contract (docs/PLAN.md §"Rust workspace"): no fs, no db, no
+# network. Beyond the serde family it uses:
+#  - indexmap: TS `Map` is insertion-ordered; IndexMap preserves that order so
+#    `--json` key order matches the TS oracle byte for byte.
+#  - chrono: `localDayKey`/`dayKey` in the TS core do implicit LOCAL-timezone
+#    math (`new Date(ms)`); chrono::Local is the Rust equivalent. Time math
+#    only — no environment access beyond the process timezone.
+serde = { workspace = true }
+serde_json = { workspace = true }
+indexmap = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+# Test fixtures hash account identities exactly like the TS
+# `accountFromMetadata` the CLI test builders wrap (sha256 over the JSON
+# identity tuple). Dev-only: never part of the library's dependency graph.
+sha2 = { workspace = true }

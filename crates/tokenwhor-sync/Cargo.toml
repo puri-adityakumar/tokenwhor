@@ -1,0 +1,17 @@
+[package]
+name = "tokenwhor-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Versioned device-scoped usage sync contract and HTTP client."
+
+[dependencies]
+tokenwhor-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+url = "2"
+chrono.workspace = true

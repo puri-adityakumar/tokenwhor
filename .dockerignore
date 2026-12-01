@@ -1,0 +1,17 @@
+.git
+.zcode
+target
+reference
+**/node_modules
+**/.env
+**/.env.*
+!**/.env.example
+**/*.sqlite
+**/*.sqlite-*
+**/*.db
+**/cloud-device.json
+**/backup
+**/*.db-*
+**/usage.html
+**/usage.json
+**/sync.log

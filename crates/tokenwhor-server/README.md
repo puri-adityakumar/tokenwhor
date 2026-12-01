@@ -1,0 +1,72 @@
+# tokenwhor-server
+
+A self-hosted, single-owner HTTPS sync API backed by PostgreSQL. This is not a public SaaS signup service. Terminate TLS at a trusted reverse proxy and keep the service/database private. The server does not log request bodies, bearer credentials, or database connection strings.
+
+## Run
+
+Set `DATABASE_URL`, `OWNER_TOKEN` (at least 32 random characters), and optionally `BIND`/`PORT`; then run `cargo run -p tokenwhor-server`. PostgreSQL TLS is required with verified public roots by default; the connection never silently downgrades. `sslmode=disable` is accepted only when every configured database host is loopback or a Unix socket, for isolated local development. Schema creation runs at startup. The owner token is a bootstrap/administration secret: use it only for enrollment, device rename, and revocation. Enrolled device tokens are random 256-bit values; only SHA-256 digests are stored. Device tokens authorize private reads and writes. Revoked devices are rejected on each private request.
+
+`GET /health` is unauthenticated. The v1 routes are `POST /v1/enroll`, `POST /v1/push`, `GET /v1/pull?cursor=N&limit=200`, `GET /v1/devices`, `PATCH /v1/devices/{id}`, and `DELETE /v1/devices/{id}`. The protocol version is fixed at 1. A push batch is atomic; stale revisions are acknowledged without replacement, equal identical revisions are acknowledged, and equal revisions with different payloads return 409. Newer revisions replace older snapshots, including when usage totals decrease. Account writes are serialized before cursor allocation so pull pages cannot skip committed rows. Tombstones retain history and are delivered as changes.
+
+## Public sharing
+
+Public routes are disabled unless `PUBLIC_SHARING=true` and a valid `PUBLIC_SLUG` are both configured. Then `GET /api/public/{slug}/stats` and `/card.svg` expose only aggregate session counts, the number of devices with retained snapshots, per-harness counts, token buckets, known-cost floor, and update time/caveats. They do not expose IDs, names, projects, prompts, raw session records, or account details. The response explicitly says that only synced session snapshots are represented; sources that cannot provide snapshots are omitted, so totals may be incomplete. Cost totals include known reported and estimated values; unknown costs are excluded, the amount is rounded down and capped at $1 trillion, and the response labels it a floor. No daily totals are exposed; session day basis comes from source snapshots. The SVG escapes interpolated text and has short shared-cache headers. Public aggregate counts treat each device's session as separate; no cross-device deduplication is performed.
+
+## Operational limits
+
+The API caps JSON requests at 2 MiB, push batches at the protocol limit (200), pull pages at 200, and limits names, keys, nested model/day arrays, and field sizes. Snapshot timestamps, token counts, API calls, and costs are validated. PostgreSQL must be reachable at startup. Use network-level rate limiting at the TLS proxy; this MVP does not implement built-in IP throttling. HTTPS is assumed to be terminated by the host/proxy. There is no owner-token recovery mechanism: preserve a secure copy and restrict access to environment configuration. Back up the database; revocation prevents future use but retains already uploaded history. PostgreSQL integration tests only read `TOKENWHOR_ISOLATED_TEST_DATABASE_URL` and require a database named `tokenwhor_test` or `tokenwhor_test_*`; they never read `DATABASE_URL`.
+
+## Container
+
+From the repository root, build with `docker build -f crates/tokenwhor-server/Dockerfile -t tokenwhor-server .`. Provide the environment variables above and a reachable PostgreSQL instance when running it.
+
+### Two-device smoke test
+
+Run from the repository root on a Linux host with Docker, a stable Rust
+toolchain, Python 3, curl, and jq.
+
+```sh
+docker build -f crates/tokenwhor-server/Dockerfile -t tokenwhor-server:smoke .
+cargo build --locked -p tokenwhor-cli --bin tokenwhor-rs
+bash crates/tokenwhor-server/smoke-test.sh tokenwhor-server:smoke target/debug/tokenwhor-rs
+```
+
+The script creates a disposable PostgreSQL 17 database and two isolated CLI
+homes. Both containers bind to loopback using Docker host networking. The test
+enrolls both devices, queues synthetic usage during a server outage, and checks
+that it uploads on reconnect and reaches the other client. Each client sees
+100 tokens for device A, 250 for device B, and 350 across two sessions. The
+script restarts PostgreSQL and the API, then replays an already accepted upload
+and checks that both the row counts and the server cursor stay the same. It
+removes the test containers, volume, and client homes on exit.
+
+## Recovery and verification
+
+Startup applies versioned, transactional schema initialization under an advisory
+lock and refuses a newer or incompatible schema. The server uses one serialized
+database connection for this personal MVP. If that connection closes, health
+becomes unavailable and the process exits with an error; configure the hosting
+supervisor to restart it. This is not a high-availability pool.
+
+Snapshots are capped at 256 KiB and one trillion total tokens per record;
+upload batches are byte-bounded and download pages stay below the client limit.
+Public aggregates are cached inside the process for 60 seconds; rate limiting
+at the proxy remains necessary. That cache and GitHub's image proxy can delay
+public updates. Tombstones remove a snapshot from active totals, not from the
+change log; source-log disappearance alone does not remove retained history.
+
+Owner-authorized re-enrollment supplies the stable local installation ID and
+rotates that device's credential rather than creating a duplicate. Do not clone
+that local identity onto two active machines. A deleted/restored local database
+and cloud purge/retention need a deliberate recovery policy; no account signup,
+token recovery UI or automatic device-key recovery is provided.
+
+Postgres tests are explicitly ignored in the default suite. With a disposable
+database and the test-only URL configured, run:
+
+```sh
+cargo test --locked -p tokenwhor-server --test postgres_contract -- --ignored
+```
+
+CI provisions its own Postgres service for this command. The container smoke
+test above exercises the deployment with the Rust CLI.

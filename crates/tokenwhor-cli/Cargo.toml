@@ -1,0 +1,31 @@
+[package]
+name = "tokenwhor-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The tokenwhor-rs binary: headless CLI, self-contained HTML report, ratatui TUI."
+
+[[bin]]
+name = "tokenwhor-rs"
+path = "src/main.rs"
+
+[dependencies]
+tokenwhor-core = { workspace = true }
+tokenwhor-app.workspace = true
+tokenwhor-store = { workspace = true }
+tokenwhor-sync.workspace = true
+chrono = { workspace = true }
+clap = { workspace = true }
+crossterm = { workspace = true }
+indexmap = { workspace = true }
+ratatui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokenwhor-harnesses.workspace = true
+# the SQLite-backed collector fixtures in tests/collect.rs build real
+# databases the way the TS e2e does (backend.test.ts:880)
+rusqlite = { workspace = true }

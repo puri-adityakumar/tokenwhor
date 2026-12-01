@@ -1,0 +1,7 @@
+# rustfmt configuration for tokenwhor-rs.
+# Stable options only — no nightly-only knobs (imports_granularity and friends
+# warn on stable toolchains and would make `cargo fmt` non-portable).
+max_width = 100
+newline_style = "Unix"
+use_field_init_shorthand = true
+use_try_shorthand = true

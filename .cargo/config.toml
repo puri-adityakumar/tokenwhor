@@ -1,0 +1,5 @@
+# The TS repo's `bun run web` script (`--html --out usage.html && open
+# usage.html`) as a cargo alias: `cargo web` writes usage.html. The `open`
+# step is dropped on purpose — the Rust tool never opens a browser.
+[alias]
+web = "run --bin tokenwhor-rs -- --html --out usage.html"

@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+default-members = ["crates/tokenwhor-cli"]
+members = [
+    "crates/tokenwhor-app",
+    "crates/tokenwhor-cli",
+    "crates/tokenwhor-sync",
+    "crates/tokenwhor-server",
+    "crates/tokenwhor-core",
+    "crates/tokenwhor-harnesses",
+    "crates/tokenwhor-store",
+]
+
+[workspace.package]
+version = "0.1.0-beta.1"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/puri-adityakumar/tokenwhor"
+
+[workspace.dependencies]
+tokenwhor-app = { path = "crates/tokenwhor-app", version = "=0.1.0-beta.1" }
+tokenwhor-core = { path = "crates/tokenwhor-core", version = "=0.1.0-beta.1" }
+tokenwhor-harnesses = { path = "crates/tokenwhor-harnesses", version = "=0.1.0-beta.1" }
+tokenwhor-store = { path = "crates/tokenwhor-store", version = "=0.1.0-beta.1" }
+tokenwhor-sync = { path = "crates/tokenwhor-sync", version = "=0.1.0-beta.1" }
+
+# Shared dependency versions live here so member crates inherit with
+# `workspace = true` and later phases never churn versions per crate.
+# serde_json MUST keep `preserve_order`: byte-compatibility of `--json` with
+# the TS oracle depends on insertion-ordered maps (docs/PLAN.md §"Tech mapping").
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+indexmap = { version = "2.14.2", features = ["serde"] }
+clap = { version = "4.6.7", features = ["derive"] }
+rusqlite = { version = "0.41.0", features = ["bundled"] }
+zstd = { version = "0.14.3" }
+chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = { version = "0.10.4" }
+walkdir = { version = "2.5.0" }
+sha2 = { version = "0.11.1" }
+# `Intl.DateTimeFormat().resolvedOptions().timeZone` — the IANA name the
+# `--json` `timezone` field reports. chrono gives offsets, not names.
+iana-time-zone = "0.1"
+ratatui = { version = "0.30.2" }
+crossterm = { version = "0.29.0" }
