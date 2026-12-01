@@ -3,13 +3,15 @@
 //! agrees with the TUI") and `apps/cli/tests/backend.test.ts` (web projection
 //! / home-directory redaction).
 //!
-//! The live-data tests drive the real `tokenwhor-rs --html` the way the TS
+//! The binary tests drive the real `tokenwhor-rs --html` the way the TS
 //! repo's `audit:web` regenerates the report, because the scan's subprocess
 //! isolation self-execs `current_exe()` — which under `cargo test` is the
 //! test binary, not the CLI. The deterministic tests build payloads in
 //! process from the S/T/R fixtures.
 
-use std::process::Command;
+mod common;
+
+use common::isolated_cli;
 
 use serde_json::Value;
 use tokenwhor_cli::stats::compute_stats;
@@ -18,10 +20,6 @@ use tokenwhor_cli::web::scrub::{redact_path, scrub_text};
 use tokenwhor_core::aggregate::aggregate;
 use tokenwhor_core::testing::{r, s};
 use tokenwhor_harnesses::attribution::account_from_metadata;
-
-fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tokenwhor-rs"))
-}
 
 // ---------------------------------------------------------------------------
 // redactPath / scrubText (invariants.test.ts:1266, backend.test.ts:789)
@@ -272,12 +270,11 @@ fn a_null_cost_stays_null_and_numbers_stay_exact() {
 }
 
 // ---------------------------------------------------------------------------
-// The live tests: the real binary, this machine's real data (the TS suite's
-// `loadAll()` tests, driven through the compiled report).
+// The report tests run the real binary against synthetic logs.
 // ---------------------------------------------------------------------------
 
 /// Generate a report with the real binary and synthetic logs, never user data.
-fn generate_live_report() -> (String, Value) {
+fn generate_fixture_report() -> (String, Value) {
     let path = std::env::temp_dir().join(format!(
         "tokenwhor-rs-web-test-{}-{}.html",
         std::process::id(),
@@ -292,9 +289,7 @@ fn generate_live_report() -> (String, Value) {
     std::fs::write(home.join(".qwen/session.jsonl"),
         serde_json::json!({"timestamp":"2026-10-25T12:00:00Z","model":"unpriced-test-model","usage":{"input_tokens":100,"output_tokens":20}}).to_string()
     ).unwrap();
-    let out = bin()
-        .env_clear()
-        .env("HOME", &home)
+    let out = isolated_cli(&home)
         .env("TOKENWHOR_DATA_DIR", fixture.join("data"))
         .env("TMPDIR", &fixture)
         .env("TZ", "UTC")
@@ -325,19 +320,19 @@ fn generate_live_report() -> (String, Value) {
 }
 
 #[test]
-fn the_live_payload_carries_no_absolute_path_anywhere() {
-    let (html, payload) = generate_live_report();
-    assert_no_leaks(&serde_json::to_string(&payload).unwrap(), "live payload");
+fn the_fixture_payload_carries_no_absolute_path_anywhere() {
+    let (html, payload) = generate_fixture_report();
+    assert_no_leaks(&serde_json::to_string(&payload).unwrap(), "fixture payload");
     // and the whole FILE carries none either (titles can also surface in the
     // static chrome, and the file is what actually gets shared)
     assert_no_leaks(&html, "live report file");
 }
 
 #[test]
-fn the_live_payload_reports_the_full_probe_not_just_the_successes() {
+fn the_fixture_payload_reports_the_full_probe_not_just_the_successes() {
     // a health view that can only list successes cannot tell a clean read
     // from a failed one, and every total would silently read as complete
-    let (_, payload) = generate_live_report();
+    let (_, payload) = generate_fixture_report();
     assert_eq!(payload["probed"]["total"], 18);
     assert_eq!(payload["harnesses"].as_array().unwrap().len(), 18);
     let failed = payload["probed"]["failed"].as_i64().unwrap();
@@ -346,8 +341,8 @@ fn the_live_payload_reports_the_full_probe_not_just_the_successes() {
 }
 
 #[test]
-fn the_live_report_totals_equal_the_aggregate_exactly() {
-    let (_, payload) = generate_live_report();
+fn the_fixture_report_totals_equal_the_aggregate_exactly() {
+    let (_, payload) = generate_fixture_report();
     let grand = payload["totals"]["tokens"].as_i64().unwrap();
     let mix: i64 = ["input", "output", "cacheRead", "cacheWrite", "reasoning"]
         .into_iter()
@@ -385,8 +380,8 @@ fn the_live_report_totals_equal_the_aggregate_exactly() {
 }
 
 #[test]
-fn the_live_report_is_one_self_contained_file() {
-    let (html, _) = generate_live_report();
+fn the_fixture_report_is_one_self_contained_file() {
+    let (html, _) = generate_fixture_report();
     assert!(html.starts_with("<!doctype html>\n<html lang=\"en\">"));
     assert!(html.ends_with("</body>\n</html>\n"));
     // no external assets of any kind — the whole point is file://

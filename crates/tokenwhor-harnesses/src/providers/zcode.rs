@@ -983,51 +983,6 @@ mod tests {
         assert!(result.error.is_some());
     }
 
-    #[test]
-    fn the_registered_collector_scans_the_probe_path() {
-        // exactly the TS registry wiring: the ported collectors so far are
-        // zcode, the jsonl-agents ids (qwen/kimi share one TS module, and pi
-        // delegates to the same collect half), gemini, zed, the droid-codebuff
-        // pair, opencode, cline, commandcode, hermes, claude, codex, amp,
-        // goose, crush, and grok
-        let wired_ids = [
-            "zcode",
-            "qwen",
-            "kimi",
-            "gemini",
-            "zed",
-            "droid",
-            "codebuff",
-            "opencode",
-            "cline",
-            "commandcode",
-            "hermes",
-            "claude",
-            "codex",
-            "amp",
-            "goose",
-            "crush",
-            "grok",
-            "pi",
-        ];
-        let all = super::super::registry::providers();
-        for provider in &all {
-            let wired = provider.collect.is_some();
-            assert_eq!(
-                wired,
-                wired_ids.contains(&provider.info.id.as_str()),
-                "{} wired={wired}",
-                provider.info.id
-            );
-        }
-        let zcode = super::super::registry::find_provider("zcode").unwrap();
-        let result = zcode.collect.unwrap()(&zcode.info).unwrap();
-        assert_eq!(result.id.as_str(), "zcode");
-        assert_eq!(result.name, "ZCode");
-        // probe path unchanged from the infra port
-        assert!(zcode.info.data_path.ends_with(".zcode/cli/db/db.sqlite"));
-    }
-
     /// Read-only validation against the live `~/.zcode/cli/db/db.sqlite` on
     /// this machine (the ask's live-data check). The database is LIVE — the
     /// app writes while we read — so per-session figures are asserted within

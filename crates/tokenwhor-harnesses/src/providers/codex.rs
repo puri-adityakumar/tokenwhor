@@ -19,7 +19,7 @@
 //! newest observation per window via `latest_quotas`).
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use indexmap::IndexMap;
 use serde_json::{Value as Json, json};
@@ -31,7 +31,7 @@ use tokenwhor_core::types::{
 };
 
 use super::jsonl_agents::parse_iso_like;
-use super::registry::env_then;
+use super::registry::codex_data_dir;
 use crate::attribution::{account_from_metadata, attribution_key, truthy, upstream_from_metadata};
 use crate::files::{map_files, walk_files};
 use crate::pricing::estimate_cost_classified;
@@ -398,12 +398,6 @@ fn first_ts(j: &Json, p: &Json) -> i64 {
     }
 }
 
-/// `~/.codex` (TS `CODEX_DATA_DIR ?? …`, codex.ts:159); the sessions dir and
-/// the optional index live inside it.
-fn codex_data_dir() -> PathBuf {
-    env_then("CODEX_DATA_DIR", &[".codex"], &[])
-}
-
 /// TS `makeCodexProvider(dir).load()` (codex.ts:125) — parameterized for
 /// tests; the registry collector is [`collect`]. `installed` probes the DATA
 /// DIR while `data_path` is the sessions dir inside it, exactly like the TS.
@@ -484,6 +478,8 @@ pub fn collect(info: &ProviderInfo) -> Result<HarnessResult, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use tokenwhor_core::normalize::normalize_result;
     use tokenwhor_core::types::CoverageStatus;

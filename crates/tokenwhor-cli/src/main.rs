@@ -82,11 +82,11 @@ fn run_viewer(cli: &Cli) {
     }
 
     if args.json {
-        match tokenwhor_cli::stats_service::run_json(&args) {
-            Ok(document) => {
-                println!("{document}");
-                std::process::exit(0);
-            }
+        match tokenwhor_cli::stats_service::run_json(&args).and_then(|mut document| {
+            document.push('\n');
+            tokenwhor_cli::write_stdout(&document)
+        }) {
+            Ok(()) => std::process::exit(0),
             Err(err) => {
                 eprintln!("tokenwhor: {err}");
                 std::process::exit(1);

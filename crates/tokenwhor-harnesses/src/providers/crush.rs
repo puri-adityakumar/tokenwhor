@@ -1,15 +1,16 @@
 //! Ported 1:1 from the TS repo's `packages/harnesses/src/providers/crush.ts`.
 //!
-//! Crush — `~/.local/share/crush/crush.db`, one `sessions` row per session
-//! with prompt/completion/cache token counts and a self-reported aggregate
+//! Crush tracks project databases in its global `projects.json`. Older
+//! sources can still supply a single `crush.db`. Each `sessions` row has
+//! prompt/completion/cache token counts and a self-reported aggregate
 //! `cost`. crush stores the model on messages, not the session
 //! (crush.ts:62), so the model is always 'unknown' and the model part keeps
 //! the estimate-based cost label even when the session's reported cost wins
 //! (crush.ts:77-78).
 
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
@@ -86,19 +87,22 @@ fn query_sessions(db: &Connection) -> Result<Vec<Row>, String> {
     Ok(out)
 }
 
-/// Scan the Crush database at `db_path` (TS `crushProvider.load()`,
-/// crush.ts:35-87).
-pub fn load(db_path: &Path) -> HarnessResult {
-    let mut result = HarnessResult {
+fn result_for(path: &Path, installed: bool) -> HarnessResult {
+    HarnessResult {
         id: HarnessId::new("crush"),
         name: "Crush".to_string(),
-        installed: db_path.exists(),
-        data_path: db_path.to_string_lossy().into_owned(),
+        installed,
+        data_path: path.to_string_lossy().into_owned(),
         sessions: Vec::new(),
         error: None,
         coverage: None,
         quotas: None,
-    };
+    }
+}
+
+/// Scan a single Crush database.
+pub fn load(db_path: &Path) -> HarnessResult {
+    let mut result = result_for(db_path, db_path.exists());
     if !result.installed {
         return result;
     }
@@ -204,10 +208,80 @@ pub fn load(db_path: &Path) -> HarnessResult {
     result
 }
 
-/// The collector registered in [`super::registry`] (the TS `load()` half of
-/// `crushProvider`, crush.ts:31-34).
+#[derive(serde::Deserialize)]
+struct ProjectRegistry {
+    projects: Option<Vec<Project>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Project {
+    path: PathBuf,
+    data_dir: Option<PathBuf>,
+}
+
+fn load_projects(registry: &Path) -> HarnessResult {
+    let mut result = result_for(registry, true);
+    let contents = match std::fs::read(registry) {
+        Ok(contents) => contents,
+        Err(error) => {
+            if error.kind() == ErrorKind::NotFound {
+                result.installed = false;
+            } else {
+                result.error = Some(error.to_string());
+            }
+            return result;
+        }
+    };
+    let registry: ProjectRegistry = match serde_json::from_slice(&contents) {
+        Ok(registry) => registry,
+        Err(error) => {
+            result.error = Some(error.to_string());
+            return result;
+        }
+    };
+    let mut databases = HashSet::new();
+    let mut session_ids = HashSet::new();
+    for project in registry.projects.unwrap_or_default() {
+        if !project.path.is_absolute() {
+            continue;
+        }
+        let data_dir = project
+            .data_dir
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(".crush"));
+        let path = project.path.join(data_dir).join("crush.db");
+        let canonical = match path.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                result.error.get_or_insert_with(|| error.to_string());
+                continue;
+            }
+        };
+        if !databases.insert(canonical) {
+            continue;
+        }
+        let project_result = load(&path);
+        if let Some(error) = project_result.error {
+            result.error.get_or_insert(error);
+        }
+        for mut session in project_result.sessions {
+            if session_ids.insert(session.id.clone()) {
+                session.project = project.path.to_string_lossy().into_owned();
+                result.sessions.push(session);
+            }
+        }
+    }
+    result
+}
+
 pub fn collect(info: &ProviderInfo) -> Result<HarnessResult, String> {
-    Ok(load(Path::new(&info.data_path)))
+    let path = Path::new(&info.data_path);
+    Ok(if path.ends_with("projects.json") {
+        load_projects(path)
+    } else {
+        load(path)
+    })
 }
 
 #[cfg(test)]

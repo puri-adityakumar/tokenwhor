@@ -256,7 +256,10 @@ fn a_backup_round_trips_through_disk_into_a_fresh_store() {
     let (db, backup) = seeded_backup(&dir);
 
     let target = dir.path().join("backup").join("local.json");
-    let written = write_backup(&backup, &target).expect("write");
+    let mut previous_backup = backup.clone();
+    previous_backup.exported_at = "2026-10-25T12:00:00.000Z".into();
+    write_backup(&previous_backup, &target).expect("write an existing backup to replace");
+    let written = write_backup(&backup, &target).expect("replace the backup");
     assert_eq!(written, target);
     assert!(target.exists(), "the rename landed");
     assert!(
@@ -419,7 +422,7 @@ fn the_data_dir_is_the_platform_application_support_dir() {
     assert!(dir.ends_with(std::path::Path::new(
         "Library/Application Support/tokenwhor-rs"
     )));
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     assert!(dir.ends_with(std::path::Path::new("tokenwhor-rs")));
     assert!(
         backup_path().starts_with(&dir),

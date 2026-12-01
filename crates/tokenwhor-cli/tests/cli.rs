@@ -1,13 +1,11 @@
 //! Binary-level tests of the argument surface (P4): the TS error texts, exit
 //! codes, and the `--json` document shape through the real `tokenwhor-rs`.
 
-use std::process::Command;
+mod common;
+
+use common::isolated_cli;
 
 use serde_json::Value;
-
-fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_tokenwhor-rs"))
-}
 
 fn run(args: &[&str]) -> (i32, String, String) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -24,10 +22,8 @@ fn run(args: &[&str]) -> (i32, String, String) {
     let data = temp.join("data");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&data).unwrap();
-    let out = bin()
+    let out = isolated_cli(&home)
         .args(args)
-        .env_clear()
-        .env("HOME", &home)
         .env("TOKENWHOR_DATA_DIR", &data)
         .env("TMPDIR", &temp)
         .env("TZ", "UTC")
@@ -56,9 +52,8 @@ fn no_history_is_live_only_while_offline_keeps_local_history() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&data).unwrap();
     let run = |flag: &str| {
-        bin()
+        isolated_cli(&home)
             .args(["--json", flag, "--sources", ""])
-            .env("HOME", &home)
             .env("TOKENWHOR_DATA_DIR", &data)
             .output()
             .unwrap()
@@ -95,10 +90,8 @@ fn a_failed_source_keeps_its_last_successful_scan_across_invocations() {
     let sessions = codex.join("sessions");
     std::fs::create_dir_all(&sessions).unwrap();
     let run = || {
-        let out = bin()
+        let out = isolated_cli(&temp)
             .args(["--json", "--offline", "--sources", "codex"])
-            .env_clear()
-            .env("HOME", &temp)
             .env("TOKENWHOR_DATA_DIR", temp.join("data"))
             .env("CODEX_DATA_DIR", &codex)
             .output()
@@ -296,4 +289,26 @@ fn the_card_honours_an_explicit_colour_opt_out() {
         "mono card must have no ANSI escapes"
     );
     assert!(out.contains("total tokens"), "{out}");
+}
+
+#[test]
+fn headless_reports_tolerate_a_closed_stdout_pipe() {
+    use std::process::Stdio;
+
+    let home = std::env::temp_dir().join(format!("tokenwhor-closed-pipe-{}", std::process::id()));
+    for report in ["--json", "--html", "--card"] {
+        let mut child = isolated_cli(&home)
+            .args([report, "--no-history", "--offline", "--sources="])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{report}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

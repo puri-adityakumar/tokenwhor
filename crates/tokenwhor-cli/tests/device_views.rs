@@ -1,5 +1,10 @@
 //! Device-separated totals through the real binary, using synthetic cached data.
-use std::{net::TcpListener, process::Command};
+
+mod common;
+
+use std::net::TcpListener;
+
+use common::isolated_cli;
 use tokenwhor_core::testing::{r, s};
 use tokenwhor_store::HistoryDb;
 use tokenwhor_sync::{
@@ -96,7 +101,7 @@ fn offline_binary_filters_devices_and_sources_without_duplicate_self_cache() {
         .collect();
     db.merge(r(queued_sessions, "claude"), true).unwrap();
     let query = |selector: &str, sources: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_tokenwhor-rs"))
+        let output = isolated_cli(&root.join("home"))
             .args([
                 "--json",
                 "--offline",
@@ -105,8 +110,6 @@ fn offline_binary_filters_devices_and_sources_without_duplicate_self_cache() {
                 "--device",
                 selector,
             ])
-            .env_clear()
-            .env("HOME", root.join("home"))
             .env("TOKENWHOR_DATA_DIR", &data)
             .env("TZ", "UTC")
             .env("TMPDIR", &root)
@@ -143,10 +146,8 @@ fn offline_binary_filters_devices_and_sources_without_duplicate_self_cache() {
         251,
         "remote snapshots never upload"
     );
-    let status = Command::new(env!("CARGO_BIN_EXE_tokenwhor-rs"))
+    let status = isolated_cli(&root.join("home"))
         .args(["cloud", "status"])
-        .env_clear()
-        .env("HOME", root.join("home"))
         .env("TOKENWHOR_DATA_DIR", &data)
         .output()
         .unwrap();

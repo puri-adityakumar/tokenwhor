@@ -286,6 +286,7 @@ mod tests {
         Provider::new(id, id, String::new())
     }
 
+    #[cfg(unix)]
     fn sh(script: &str) -> CollectorCmd {
         CollectorCmd {
             program: "/bin/sh".to_string(),
@@ -293,6 +294,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     /// `sh -c '<script with $1>' <envelope>`: the envelope travels as a
     /// positional argument so no shell quoting ever mangles the JSON.
     fn sh_with(script: &str, arg: &str) -> CollectorCmd {
@@ -307,21 +309,24 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn print_envelope() -> CollectorCmd {
         sh_with("printf '%s' \"$1\"", &healthy_envelope())
     }
 
+    #[cfg(unix)]
     fn healthy_envelope() -> String {
         // The TS fixture collector's healthy branch (collector-process.ts).
         r#"{"result":{"id":"droid","name":"Fixture","installed":true,"dataPath":"","sessions":[{"id":"healthy","harness":"droid","name":"","project":"","model":"m","startedAt":1,"lastActiveAt":1,"tokens":{"input":10,"output":0,"cacheRead":0,"cacheWrite":0,"reasoning":0},"costUsd":null,"costSource":"unknown","models":[]}],"coverage":null,"quotas":null}}"#.to_string()
     }
 
+    #[cfg(unix)]
     #[test]
     fn hard_deadline_kills_a_hung_collector_while_siblings_succeed() {
         // Ported from the TS backend test (backend.test.ts:692). /bin/sleep
         // stands in for the fixture's synchronous busy-loop child.
         let start = Instant::now();
-        let hung = collect_harness_with(&p("codex"), 150, sh("sleep 30")).unwrap();
+        let hung = collect_harness_with(&p("codex"), 150, sh("exec sleep 30")).unwrap();
         let healthy = collect_harness_with(&p("droid"), 5_000, print_envelope()).unwrap();
         assert_eq!(
             hung.coverage.as_ref().unwrap().status,
@@ -333,6 +338,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_child_that_prints_then_hangs_still_misses_the_deadline() {
         // stdout is complete but exit never comes: TS `Promise.all([output,
@@ -343,7 +349,7 @@ mod tests {
             &p("codex"),
             150,
             sh_with(
-                "printf '%s' \"$1\"; exec 1>&-; sleep 30",
+                "printf '%s' \"$1\"; exec 1>&-; exec sleep 30",
                 &healthy_envelope(),
             ),
         )
@@ -355,6 +361,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
+    #[cfg(unix)]
     #[test]
     fn collector_crashes_and_malformed_responses_fail_per_harness() {
         // Ported from the TS backend test (backend.test.ts:703).
@@ -403,6 +410,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_healthy_result_is_normalized_against_the_provider_identity() {
         // The envelope claims id 'droid'; the scan of provider 'zcode' must

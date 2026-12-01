@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::Connection;
-use rusqlite::OpenFlags;
+use rusqlite::{OpenFlags, OptionalExtension};
 
 /// A WAL-mode database whose `-wal` and `-shm` files are gone (the app that
 /// owns it exited cleanly) cannot be opened by a read-only connection: SQLite
@@ -44,14 +44,13 @@ fn is_wal_database(path: &Path) -> bool {
         .is_ok_and(|_| header[18] == 2 && header[19] == 2)
 }
 
-const OPEN_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY
-    .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
-    .union(OpenFlags::SQLITE_OPEN_URI);
+const OPEN_FLAGS: OpenFlags =
+    OpenFlags::SQLITE_OPEN_READ_ONLY.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
 
 /// `readonly: true, create: false` + busy timeout + one shared deferred read
 /// transaction, verified by a probe statement (TS `attempt`, sqlite.ts:16).
-fn attempt(target: &str) -> rusqlite::Result<Connection> {
-    let db = Connection::open_with_flags(target, OPEN_FLAGS)?;
+fn attempt(target: impl AsRef<Path>, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(target, flags)?;
     if let Err(err) = open_transaction(&db) {
         let _ = db.close();
         return Err(err);
@@ -69,7 +68,7 @@ fn open_transaction(db: &Connection) -> rusqlite::Result<()> {
     // the file (and the one that fails on a database read-only SQLite cannot
     // map — that failure is what triggers the immutable retry).
     let mut stmt = db.prepare("SELECT name FROM sqlite_master LIMIT 1")?;
-    let _ = stmt.query_row([], |_row| Ok(()));
+    stmt.query_row([], |_row| Ok(())).optional()?;
     Ok(())
 }
 
@@ -82,21 +81,24 @@ fn should_retry_immutable(err: &rusqlite::Error, path: &Path) -> bool {
         && !has_pending_wal(path)
 }
 
-/// `file:` URI with `?immutable=1`, percent-encoded the way TS's
-/// `pathToFileURL` renders it (RFC 3986 unreserved characters stay literal).
-fn immutable_uri(path: &Path) -> String {
-    const UNRESERVED: &str = "-._~";
-    let mut out = String::from("file://");
-    for byte in path.as_os_str().as_encoded_bytes() {
-        let c = *byte as char;
-        if c.is_ascii_alphanumeric() || UNRESERVED.contains(c) || c == '/' {
-            out.push(c);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out.push_str("?immutable=1");
-    out
+/// SQLite uses file URIs to opt into immutable reads. Resolve relative paths
+/// first so filenames with spaces, drive letters, or URI metacharacters work.
+fn immutable_uri(path: &Path) -> Option<String> {
+    let absolute = std::path::absolute(path).ok()?;
+    let uri = url::Url::from_file_path(absolute).ok()?;
+    // SQLite's default build rejects remote authorities. On Windows an empty
+    // authority with two leading slashes in the path still names the UNC share.
+    let mut target = match uri.host_str() {
+        Some(host) => format!("file:////{host}{}", uri.path()),
+        None => uri.into(),
+    };
+    target.push_str("?immutable=1");
+    Some(target)
+}
+
+fn attempt_immutable(path: &Path) -> Option<rusqlite::Result<Connection>> {
+    let target = immutable_uri(path)?;
+    Some(attempt(target, OPEN_FLAGS | OpenFlags::SQLITE_OPEN_URI))
 }
 
 /// Open a harness database for reading only (TS `openReadonly`, sqlite.ts:45).
@@ -123,19 +125,18 @@ pub fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
         && is_wal_database(path)
         && !has_pending_wal(path)
         && !shm_path(path).exists();
-    if cleanly_exited_wal && let Ok(db) = attempt(&immutable_uri(path)) {
+    if cleanly_exited_wal && let Some(Ok(db)) = attempt_immutable(path) {
         return Ok(db);
     }
     // fall through to the plain open so a weird failure surfaces as the
     // real SQLite error rather than the immutable one
-    let target = path.to_string_lossy().into_owned();
-    match attempt(&target) {
+    match attempt(path, OPEN_FLAGS) {
         Ok(db) => Ok(db),
         Err(err) => {
             if !should_retry_immutable(&err, path) {
                 return Err(err);
             }
-            attempt(&immutable_uri(path))
+            attempt_immutable(path).unwrap_or(Err(err))
         }
     }
 }
@@ -214,7 +215,7 @@ mod tests {
         // database reads, refuses writes, leaves the file byte-identical,
         // and never recreates the side files.
         let dir = TempDir::new("immutable");
-        let path = dir.path("closed.sqlite");
+        let path = dir.path("closed #%.sqlite");
         {
             // self-contained setup: exactly one row, value 7 (the TS test
             // creates the table and inserts 7 in the same batch)
@@ -226,7 +227,7 @@ mod tests {
             .unwrap();
         }
         let _ = fs::remove_file(wal_path(&path));
-        let _ = fs::remove_file(dir.path("closed.sqlite-shm"));
+        let _ = fs::remove_file(shm_path(&path));
         let before = fs::read(&path).unwrap();
         let reader = open_readonly(&path).unwrap();
         assert_eq!(sum(&reader), 7);
@@ -245,7 +246,7 @@ mod tests {
             "reading must not recreate the WAL"
         );
         assert!(
-            !dir.path("closed.sqlite-shm").exists(),
+            !shm_path(&path).exists(),
             "reading must not create the shared-memory file"
         );
     }
@@ -292,14 +293,17 @@ mod tests {
     }
 
     #[test]
-    fn immutable_uris_render_like_path_to_file_url() {
-        assert_eq!(
-            immutable_uri(Path::new("/Users/a b/harness db.sqlite")),
-            "file:///Users/a%20b/harness%20db.sqlite?immutable=1"
+    fn immutable_uri_preserves_platform_path_and_escapes_metacharacters() {
+        #[cfg(windows)]
+        let (path, expected) = (
+            r"C:\Users\a b\harness #%.sqlite",
+            "file:///C:/Users/a%20b/harness%20%23%25.sqlite?immutable=1",
         );
-        assert_eq!(
-            immutable_uri(Path::new("/plain/db.sqlite")),
-            "file:///plain/db.sqlite?immutable=1"
+        #[cfg(not(windows))]
+        let (path, expected) = (
+            "/Users/a b/harness #%.sqlite",
+            "file:///Users/a%20b/harness%20%23%25.sqlite?immutable=1",
         );
+        assert_eq!(immutable_uri(Path::new(path)).as_deref(), Some(expected));
     }
 }
