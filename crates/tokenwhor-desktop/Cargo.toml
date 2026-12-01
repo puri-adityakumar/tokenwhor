@@ -31,6 +31,8 @@ serde_json.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui = { version = "=0.2.2", default-features = false, features = ["wayland", "x11"] }
 ksni = { version = "0.3.5", default-features = false, features = ["async-io", "blocking"] }
+# GPUI 0.2.2 pulls in xattr 0.2.3, which relies on the Linux ENOATTR alias.
+libc = "=0.2.189"
 x11rb = "0.13"
 
 [target.'cfg(target_os = "windows")'.dependencies]
