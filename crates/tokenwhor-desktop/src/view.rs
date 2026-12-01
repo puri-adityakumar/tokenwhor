@@ -464,7 +464,7 @@ impl Dashboard {
         .h_full();
         let hit_area = div()
             .absolute()
-            .size_full()
+            .inset_0()
             .flex()
             .children((0..WEEK).map(|index| {
                 div()
