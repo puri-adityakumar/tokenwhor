@@ -5,6 +5,9 @@ mod platform;
 #[path = "tray/windows.rs"]
 mod platform;
 
+#[cfg(target_os = "linux")]
+pub use platform::panel_bounds;
+#[cfg(target_os = "windows")]
 pub use platform::position_panel;
 
 use std::error::Error;

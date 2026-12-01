@@ -186,7 +186,7 @@ fn run_gui(options: StatsOptions, menu_bar: bool) {
                     while let Some(request) = rx.next().await {
                         let _ = cx.update(|cx| handle_request(request, cx));
                     }
-                    let _ = cx.update(App::quit);
+                    let _ = cx.update(|cx| cx.quit());
                 })
                 .detach();
             }
@@ -304,7 +304,11 @@ fn toggle_widget(anchor: Anchor, cx: &mut App) {
         .max(220.0);
     #[cfg(not(target_os = "macos"))]
     let height = POPUP_HEIGHT;
-    let bounds = Bounds::centered(None, size(px(POPUP_WIDTH), px(height)), cx);
+    let dimensions = size(px(POPUP_WIDTH), px(height));
+    #[cfg(target_os = "linux")]
+    let bounds = tray::panel_bounds(anchor, dimensions, cx);
+    #[cfg(not(target_os = "linux"))]
+    let bounds = Bounds::centered(None, dimensions, cx);
     match cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -333,7 +337,7 @@ fn toggle_widget(anchor: Anchor, cx: &mut App) {
                 window.set_app_id("TokenWhor");
                 window.set_window_title("TokenWhor Widget");
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
             tray::position_panel(window, anchor);
             cx.new(|cx| Dashboard::new(usage.clone(), true, window, cx))
         },

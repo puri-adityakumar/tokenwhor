@@ -1,13 +1,12 @@
 use super::{Anchor, Event, Request, icon, panel_origin};
-use gpui::Window;
+use gpui::{App, Bounds, Pixels, Size, point, px};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::StandardItem;
 use ksni::{Icon, ToolTip, Tray};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::error::Error;
 use std::sync::mpsc::Sender;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
 
 pub struct StatusItem(Handle<Item>);
 
@@ -89,20 +88,22 @@ impl Tray for Item {
     }
 }
 
-pub fn position_panel(window: &Window, anchor: Anchor) {
-    let Ok(handle) = window.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Xcb(handle) = handle.as_raw() else {
-        // On Wayland the compositor positions a toplevel.
-        return;
-    };
-    if let Err(error) = move_x11_panel(handle.window.get(), anchor) {
-        eprintln!("tokenwhor-desktop: could not position tray window: {error}");
+pub fn panel_bounds(anchor: Anchor, size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
+    // On Wayland the compositor positions a toplevel.
+    if gpui::guess_compositor() == "X11"
+        && let Some(display) = cx.primary_display()
+        && let Ok(bounds) = x11_panel_bounds(anchor, size, display.bounds())
+    {
+        return bounds;
     }
+    Bounds::centered(None, size, cx)
 }
 
-fn move_x11_panel(window: u32, mut anchor: Anchor) -> Result<(), Box<dyn Error>> {
+fn x11_panel_bounds(
+    mut anchor: Anchor,
+    size: Size<Pixels>,
+    display: Bounds<Pixels>,
+) -> Result<Bounds<Pixels>, Box<dyn Error>> {
     let (connection, screen) = x11rb::connect(None)?;
     let screen = &connection.setup().roots[screen];
     let root = screen.root;
@@ -152,14 +153,19 @@ fn move_x11_panel(window: u32, mut anchor: Anchor) -> Result<(), Box<dyn Error>>
             area = [x as i32, y as i32, (x + width) as i32, (y + height) as i32];
         }
     }
-    let geometry = connection.get_geometry(window)?.reply()?;
+    // GPUI's X11 display reports the root screen in logical pixels.
+    // Position relative to the panel in physical pixels, then convert back.
+    let scale = f32::from(screen.width_in_pixels) / f32::from(display.size.width);
     let (x, y) = panel_origin(
         anchor,
         area,
-        [i32::from(geometry.width), i32::from(geometry.height)],
+        [
+            (f32::from(size.width) * scale).round() as i32,
+            (f32::from(size.height) * scale).round() as i32,
+        ],
     );
-    connection
-        .configure_window(window, &ConfigureWindowAux::new().x(x).y(y))?
-        .check()?;
-    Ok(())
+    Ok(Bounds::new(
+        point(px(x as f32 / scale), px(y as f32 / scale)),
+        size,
+    ))
 }
