@@ -5,7 +5,7 @@ Tokenwhor is a local-first Rust CLI for tracking token usage and cost across
 or from the system tray. Export usage as JSON, an ANSI stats card, or
 a self-contained HTML report.
 
-**Version `0.0.1`**
+**Beta · `0.1.0-beta.1`**
 
 ## Install from source
 
