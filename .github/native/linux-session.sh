@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${NATIVE_EVIDENCE:?Set NATIVE_EVIDENCE to the output directory}"
+mkdir -p "$NATIVE_EVIDENCE"
+session_dir=$(mktemp -d)
+trap 'kill "${panel_pid:-}" "${wm_pid:-}" 2>/dev/null || true; rm -rf "$session_dir"' EXIT
+
+export XDG_CONFIG_HOME="$session_dir/config"
+export XDG_RUNTIME_DIR="$session_dir/runtime"
+export XDG_SESSION_TYPE=x11
+export GDK_BACKEND=x11
+export GDK_SCALE=1
+export GDK_DPI_SCALE=1
+export LIBGL_ALWAYS_SOFTWARE=1
+unset WAYLAND_DISPLAY
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+# A single, fixed-width notification area makes its first icon target predictable.
+panel_config="$XDG_CONFIG_HOME/xfce4/xfconf/xfce-perchannel-xml"
+mkdir -p "$panel_config"
+cp .github/native/xfce4-panel.xml "$panel_config/"
+xfwm4 --compositor=off >"$NATIVE_EVIDENCE/xfwm4.log" 2>&1 &
+wm_pid=$!
+xfce4-panel --disable-wm-check >"$NATIVE_EVIDENCE/xfce4-panel.log" 2>&1 &
+panel_pid=$!
+
+python .github/native/smoke.py --bin-dir "${1:-target/release}" --evidence "$NATIVE_EVIDENCE"

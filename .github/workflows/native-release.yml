@@ -1,0 +1,145 @@
+name: native-release
+
+on:
+  push:
+    branches: [main, feat/hybrid-interfaces]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      windows_runner:
+        description: Windows desktop runner
+        type: choice
+        options: [hosted, interactive-self-hosted]
+        default: hosted
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux native dependencies
+        run: |
+          bash .github/native/install-linux-build-deps.sh
+          sudo apt-get install -y --no-install-recommends \
+            dbus-x11 fonts-dejavu-core libglib2.0-bin libvulkan1 mesa-vulkan-drivers \
+            tesseract-ocr x11-utils xauth xdotool xfce4-panel xfwm4 xvfb
+          python -m pip install -r .github/native/requirements.txt
+
+      - name: Build release binaries
+        id: build
+        run: cargo build --locked --release -p tokenwhor-cli -p tokenwhor-desktop
+
+      - name: Package Linux release binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/tokenwhor-native-bin"
+          tar -C target/release -czf "$RUNNER_TEMP/tokenwhor-native-bin/tokenwhor-linux-x86_64.tar.gz" \
+            tokenwhor-rs tokenwhor-desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tokenwhor-linux-x86_64
+          path: ${{ runner.temp }}/tokenwhor-native-bin/tokenwhor-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+      - name: Exercise TUI, native dashboard and system tray
+        env:
+          NATIVE_EVIDENCE: ${{ runner.temp }}/tokenwhor-native-evidence
+        run: |
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1440x1000x24' \
+            bash .github/native/linux-session.sh
+
+      - name: Test native release packages
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test --locked --release -p tokenwhor-cli -p tokenwhor-desktop
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: native-evidence-linux
+          path: ${{ runner.temp }}/tokenwhor-native-evidence
+          if-no-files-found: ignore
+
+  windows:
+    runs-on: ${{ fromJSON(inputs.windows_runner == 'interactive-self-hosted' && '["self-hosted","Windows","X64","tokenwhor-interactive"]' || '["windows-2022"]') }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Find Windows SDK shader compiler
+        shell: pwsh
+        run: |
+          $fxc = Get-Command fxc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (!$fxc) {
+            $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            $fxc = Get-ChildItem (Join-Path $sdk '*\x64\fxc.exe') |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (!$fxc) { throw 'Install an x64 Windows SDK containing fxc.exe.' }
+          "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
+
+      - name: Build release binaries
+        id: build
+        run: cargo build --locked --release -p tokenwhor-cli -p tokenwhor-desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tokenwhor-windows-x86_64
+          path: |
+            target/release/tokenwhor-rs.exe
+            target/release/tokenwhor-desktop.exe
+          if-no-files-found: error
+
+      - name: Install Windows smoke dependencies
+        shell: pwsh
+        run: |
+          $tesseract = Get-Command tesseract.exe -ErrorAction SilentlyContinue
+          if (!$tesseract) {
+            $tesseractDir = Join-Path $env:ProgramFiles 'Tesseract-OCR'
+            if (!(Test-Path (Join-Path $tesseractDir 'tesseract.exe'))) {
+              choco install tesseract --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { throw 'Could not install Tesseract.' }
+            }
+            $tesseractDir >> $env:GITHUB_PATH
+          }
+          python -m pip install -r .github/native/requirements.txt
+
+      - name: Exercise TUI, native dashboard and system tray
+        env:
+          NATIVE_EVIDENCE: ${{ runner.temp }}/tokenwhor-native-evidence
+        run: python .github/native/smoke.py --bin-dir target/release --evidence "$env:NATIVE_EVIDENCE"
+
+      - name: Test native release packages
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: >-
+          cargo test --locked --release -p tokenwhor-cli -p tokenwhor-desktop
+          -p tokenwhor-harnesses -p tokenwhor-store
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: native-evidence-windows
+          path: ${{ runner.temp }}/tokenwhor-native-evidence
+          if-no-files-found: ignore
