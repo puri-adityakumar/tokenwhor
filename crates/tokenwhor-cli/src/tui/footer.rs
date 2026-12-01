@@ -80,9 +80,14 @@ pub const HINTS: &[Hint] = &[
         false,
         &["home", "graphs", "harnesses", "health", "flex"],
     ),
-    scoped("[ ]", "graph", false, &["graphs"]),
-    scoped("\u{2190}\u{2192}", "day", false, &["graphs"]),
-    scoped("\u{23ce}", "open", false, &["home"]),
+    scoped("[ ]", "plot", false, &["graphs"]),
+    scoped(
+        "\u{2190}\u{2192}",
+        "day",
+        false,
+        &["home", "graphs", "harnesses", "flex"],
+    ),
+    scoped("\u{23ce}", "inspect", false, &["home", "harnesses"]),
     hint("[t]", "theme", false),
 ];
 
@@ -296,7 +301,11 @@ mod tests {
         }
         for tab in TABS.iter().filter(|t| **t != "graphs") {
             assert!(!keys_on(tab).contains(&"[ ]"), "{tab}");
-            assert!(!keys_on(tab).contains(&"\u{2190}\u{2192}"), "{tab}");
+            assert_eq!(
+                keys_on(tab).contains(&"\u{2190}\u{2192}"),
+                matches!(*tab, "home" | "harnesses" | "flex"),
+                "{tab}"
+            );
         }
     }
 

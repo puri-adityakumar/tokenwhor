@@ -1,0 +1,22 @@
+[package]
+name = "tokenwhor-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native TokenWhor dashboard and macOS menu-bar widget"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tokenwhor-app.workspace = true
+tokenwhor-core.workspace = true
+tokenwhor-store.workspace = true
+chrono.workspace = true
+clap.workspace = true
+gpui = { version = "=0.2.2", default-features = false, features = ["runtime_shaders"] }
+block2 = "0.6"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSButton", "NSCell", "NSControl", "NSEvent", "NSImage", "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "block2", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSGeometry", "NSObject", "NSString"] }
+futures = "0.3"
+raw-window-handle = "0.6"

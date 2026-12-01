@@ -28,26 +28,12 @@ fn bold(text: impl Into<String>, theme: &Theme, role: Role) -> Span<'static> {
     Span::styled(text.into(), theme.style(role).add_modifier(Modifier::BOLD))
 }
 
-/// the wordmark, one hue light -> accent (TS `Wordmark`: gradientHex over the
-/// one accent ramp — no second hue)
+/// The stepped mark and wordmark fit on a single terminal row.
 fn wordmark(theme: &Theme) -> Vec<Span<'static>> {
-    "tokenwhor"
-        .chars()
-        .enumerate()
-        .map(|(i, ch)| {
-            let t = i as f64 / 8.0;
-            Span::styled(
-                ch.to_string(),
-                Style::new()
-                    .fg(theme.color_of_rgb(theme.mix(
-                        theme.palette.accent_soft,
-                        theme.palette.accent,
-                        t,
-                    )))
-                    .add_modifier(Modifier::BOLD),
-            )
-        })
-        .collect()
+    vec![
+        Span::styled("⡩⠋ ", super::dashboard::ink_style(theme, 0)),
+        bold("tokenwhor", theme, Role::Fg),
+    ]
 }
 
 /// the monogram fallback (pixel font lands later — `BigNumber.tsx:47`)
@@ -64,28 +50,40 @@ fn monogram(theme: &Theme) -> Vec<Span<'static>> {
 }
 
 /// Navigation and reader failures in the wide layout.
-pub fn sidebar_lines(theme: &Theme, tab: &str, failed: usize) -> Vec<Line<'static>> {
+pub fn sidebar_lines(
+    theme: &Theme,
+    tab: &str,
+    failed: usize,
+    live_only: bool,
+) -> Vec<Line<'static>> {
     let w = SIDEBAR_INNER;
     let mut out = vec![Line::from(wordmark(theme)), Line::default()];
     for (i, t) in TABS.iter().enumerate() {
         let text = format!(" {} {}", i + 1, tab_label(t));
-        let style = if *t == tab {
-            if theme.has_backgrounds() {
-                theme
-                    .on(Role::OnAccent, Role::Accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::new().add_modifier(Modifier::REVERSED)
-            }
+        if *t == tab {
+            let style = theme.style(Role::Accent).add_modifier(Modifier::BOLD);
+            out.push(Line::from(vec![
+                Span::styled(pad_end_to(&text, w - 2), style),
+                Span::styled("░▒", style),
+            ]));
         } else {
-            theme.style(if *t == "health" && failed > 0 {
+            let role = if *t == "health" && failed > 0 {
                 Role::Warn
             } else {
                 Role::Muted
-            })
-        };
-        out.push(Line::styled(pad_end_to(&text, w), style));
+            };
+            out.push(Line::styled(pad_end_to(&text, w), theme.style(role)));
+        }
     }
+    out.push(Line::default());
+    out.push(Line::styled(
+        if live_only {
+            " Live scan"
+        } else {
+            " Local SQLite"
+        },
+        theme.style(Role::Muted),
+    ));
     if failed > 0 {
         out.push(Line::default());
         out.push(Line::styled(
@@ -188,15 +186,23 @@ pub fn compact_header(
 
 /// `?` — the full key reference (HelpOverlay.tsx), drawn as a bordered panel
 pub fn help_lines(width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    const KEYS: [(&str, &str); 15] = [
+    const KEYS: [(&str, &str); 20] = [
         (
             "1-9 / tab / [ ]",
             "switch view ([ ] picks the graph inside graphs)",
         ),
-        ("[ ] / h l", "graphs: previous / next graph, G1\u{2013}G8"),
+        ("[ ]", "graphs: previous / next plot"),
+        ("m / x", "graphs: cycle metric / token source"),
+        ("v", "graphs: toggle extended charts"),
+        ("p", "cycle blend / Bayer / radial"),
+        ("c", "Flex: copy the weekly summary"),
+        ("⏎ (harnesses)", "open the selected harness's graph"),
         ("\u{2190} \u{2192}", "graphs: move the day cursor"),
         ("\u{23ce}", "overview: open the harness list"),
-        ("j / k / \u{2191}\u{2193}", "scroll the current list"),
+        (
+            "j / k / \u{2191}\u{2193}",
+            "select a harness or scroll the current list",
+        ),
         ("g / G", "jump to top / bottom"),
         ("f", "cycle range: 7d / 30d / all"),
         ("s", "cycle sort: recent / tokens / cost"),

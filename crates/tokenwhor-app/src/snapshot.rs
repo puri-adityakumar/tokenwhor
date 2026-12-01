@@ -68,17 +68,14 @@ pub fn snapshot_from_harnesses(
     if days == Some(0) {
         return Err("Days must be a positive integer".to_string());
     }
-    let all: Vec<SessionUsage> = harnesses
+    let all = harnesses
         .iter()
-        .flat_map(|h| h.sessions.iter().cloned())
-        .collect();
+        .flat_map(|h| &h.sessions)
+        .cloned()
+        .collect::<Vec<_>>();
     let sessions = match days {
         None => all,
-        Some(days) => clip_sessions_to_range(
-            &sessions_since(&all, days as i64, now_ms),
-            days as i64,
-            now_ms,
-        ),
+        Some(days) => sessions_for_range(&all, days, now_ms),
     };
     let agg = aggregate(&sessions);
     let stats = compute_stats(&agg, &sessions, now_ms);
@@ -94,6 +91,15 @@ pub fn snapshot_from_harnesses(
         hosted,
         source_health: Vec::new(),
     })
+}
+
+/// Clip flattened observations to a viewer's active range.
+pub fn sessions_for_range(all: &[SessionUsage], days: u64, now_ms: i64) -> Vec<SessionUsage> {
+    clip_sessions_to_range(
+        &sessions_since(all, days as i64, now_ms),
+        days as i64,
+        now_ms,
+    )
 }
 
 /// Sources, history policy, timeout and device selection for a client.

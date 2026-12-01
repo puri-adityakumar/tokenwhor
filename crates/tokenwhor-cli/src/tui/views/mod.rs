@@ -8,6 +8,7 @@
 
 pub mod charts;
 pub mod chrome;
+pub(super) mod dashboard;
 pub mod flex;
 pub mod graphs;
 pub mod harnesses;

@@ -1,8 +1,9 @@
 # tokenwhor
 
 Tokenwhor is a local-first Rust CLI for tracking token usage and cost across
-18 AI coding harnesses. Explore interactive charts in the terminal or export
-usage as JSON, an ANSI stats card, or a self-contained HTML report.
+18 AI coding harnesses. Explore usage in the terminal or the native macOS
+dashboard and menu-bar widget. Export usage as JSON, an ANSI stats card, or
+a self-contained HTML report.
 
 **First public beta · `0.1.0-beta.1`**
 
@@ -34,6 +35,23 @@ and data coverage.
 | `tokenwhor-rs service install` | Schedule sync with launchd on macOS |
 
 Run `tokenwhor-rs --help` for the available flags and subcommands.
+
+## macOS dashboard and menu bar
+
+```sh
+cargo install --locked --path crates/tokenwhor-desktop
+tokenwhor-desktop
+tokenwhor-desktop --menu-bar
+```
+
+Click the stepped mark in the menu bar to see this Mac’s usage. **Dashboard**
+opens the desktop overview and **Inspect** opens the selected harness. Both
+launch modes accept `--offline`, `--no-history`, `--device`, and `--sources`.
+
+The terminal starts with the last seven days. Press `f` to change the totals
+range, `m` to cycle graph metrics, and `x` to cycle token sources. Press `p`
+to cycle chart and emblem textures, or set `TOKENWHOR_PATTERN=bayer` or
+`TOKENWHOR_PATTERN=radial` before launching either binary.
 
 ## Supported sources
 

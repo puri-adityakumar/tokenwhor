@@ -60,7 +60,7 @@ pub fn tab_label(tab: &str) -> &'static str {
 pub fn tab_blurb(tab: &str) -> &'static str {
     match tab {
         "home" => "dashboard: totals, leaders, trends",
-        "graphs" => "eight daily-burn graphs and a day cursor",
+        "graphs" => "daily tokens, sessions, known cost and day inspector",
         "harnesses" => "per-harness cards and sparklines",
         "providers" => "token share by upstream",
         "models" => "per-model tokens, cost and sources",

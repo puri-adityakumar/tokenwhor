@@ -5,11 +5,14 @@
 //! Each executable using the scanner must dispatch `--collect <id>` to
 //! [`run_collector`] before initializing its user interface.
 
+pub mod dashboard;
 pub mod load;
 mod snapshot;
 pub mod stats;
 pub mod sync;
 
-pub use snapshot::{StatsOptions, StatsService, StatsSnapshot, snapshot_from_harnesses};
+pub use snapshot::{
+    StatsOptions, StatsService, StatsSnapshot, sessions_for_range, snapshot_from_harnesses,
+};
 pub use tokenwhor_harnesses::pricing::matched_price;
 pub use tokenwhor_harnesses::providers::collector::run as run_collector;
