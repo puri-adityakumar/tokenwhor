@@ -340,10 +340,11 @@ fn owner_token(path: Option<&str>) -> Result<String, String> {
     }
     let path = path
         .ok_or_else(|| "set TOKENWHOR_OWNER_TOKEN or pass --owner-token-file PATH".to_string())?;
-    let meta = std::fs::metadata(path).map_err(|_| "cannot read owner token file".to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let meta =
+            std::fs::metadata(path).map_err(|_| "cannot read owner token file".to_string())?;
         if meta.permissions().mode() & 0o077 != 0 {
             return Err("owner token file must be private (mode 0600)".into());
         }
