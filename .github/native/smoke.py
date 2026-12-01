@@ -20,7 +20,6 @@ import psutil
 import pyte
 from PIL import Image, ImageGrab, ImageOps, ImageStat
 
-
 WINDOWS = sys.platform == "win32"
 SOURCES = ["--offline", "--no-history", "--sources=claude,qwen"]
 TIMEOUT = 45
@@ -63,8 +62,10 @@ def fixture(root):
     }
 
 
-def run(args, **options):
-    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", timeout=15, **options)
+def run(args, *, check=False, **options):
+    return subprocess.run(
+        args, check=check, capture_output=True, text=True, encoding="utf-8", timeout=15, **options,
+    )
 
 
 def check_json(binary, env, evidence, timings):

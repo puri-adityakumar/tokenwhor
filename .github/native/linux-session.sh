@@ -19,6 +19,9 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 panel_config="$XDG_CONFIG_HOME/xfce4/xfconf/xfce-perchannel-xml"
 mkdir -p "$panel_config"
 cp .github/native/xfce4-panel.xml "$panel_config/"
+# xfconfd is started by the session bus, whose environment predates Xvfb
+# and this isolated configuration directory.
+dbus-update-activation-environment DISPLAY XAUTHORITY XDG_CONFIG_HOME XDG_RUNTIME_DIR
 xfwm4 --compositor=off >"$NATIVE_EVIDENCE/xfwm4.log" 2>&1 &
 wm_pid=$!
 xfce4-panel --disable-wm-check >"$NATIVE_EVIDENCE/xfce4-panel.log" 2>&1 &
