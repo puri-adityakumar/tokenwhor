@@ -584,6 +584,7 @@ impl Dashboard {
                         .text_right()
                         .font_family(MONOSPACE)
                         .text_sm()
+                        .when(self.widget, |d| d.line_height(px(15.0)))
                         .child(fmt_tokens(row.tokens as f64))
                         .child(self.small(format!("{:.0}%", row.share))),
                 )
