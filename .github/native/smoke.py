@@ -58,7 +58,7 @@ def fixture(root):
         "TOKENWHOR_DATA_DIR": str(root / "data"),
         "XDG_CONFIG_HOME": str(root / "config"),
         "XDG_DATA_HOME": str(root / "share"),
-        "TOKENWHOR_THEME": "champagne-light",
+        "TOKENWHOR_THEME": "champagne-dark",
         "TERM": "xterm-256color",
     }
 
@@ -168,7 +168,7 @@ def check_tui(binary, env, evidence, timings):
         else:
             reader.join(timeout=10)
             assert not reader.is_alive(), "TUI output was still open after it received q"
-        assert terminal.exitstatus is not None, "TUI did not exit when it received q"
+        assert not terminal.isalive(), "TUI did not exit when it received q"
         assert terminal.exitstatus == 0, f"TUI exit status {terminal.exitstatus}"
     finally:
         terminal.close()
