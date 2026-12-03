@@ -225,6 +225,7 @@ class Desktop:
             for window in self.win32.windows(process=pid, visible_only=True):
                 if window.window_text() == title:
                     rect = window.rectangle()
+                    self.input_window = window
                     return rect.left, rect.top, rect.right, rect.bottom
             return None
 
@@ -253,12 +254,11 @@ class Desktop:
         else:
             run(["xdotool", "mousemove", "--sync", *map(str, point), "click", "1"]).check_returncode()
 
-    @staticmethod
-    def key(key):
+    def key(self, key):
         if WINDOWS:
-            from pywinauto.keyboard import send_keys
-
-            send_keys(key)
+            # GPUI handles shortcuts on WM_KEYDOWN. Unicode VK_PACKET input
+            # only produces text. Focus the window whose frame we just checked.
+            self.input_window.type_keys(key, set_foreground=True, vk_packet=False)
         else:
             run(["xdotool", "key", key]).check_returncode()
 
