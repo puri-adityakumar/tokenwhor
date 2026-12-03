@@ -28,8 +28,7 @@ tokenwhor-sync = { path = "crates/tokenwhor-sync", version = "=0.1.0-beta.1" }
 
 # Shared dependency versions live here so member crates inherit with
 # `workspace = true` and later phases never churn versions per crate.
-# serde_json MUST keep `preserve_order`: byte-compatibility of `--json` with
-# the TS oracle depends on insertion-ordered maps (docs/PLAN.md §"Tech mapping").
+# Keep `preserve_order` so `--json` retains insertion-ordered maps.
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 indexmap = { version = "2.14.2", features = ["serde"] }

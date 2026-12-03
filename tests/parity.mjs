@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-// Parity harness (P4 gate): `tokenwhor-rs --json --offline` must match the
-// TypeScript oracle, `tokenwhor --json --offline`, on the runner's live
-// harness data.
+// Historical migration tool for comparing Rust and TypeScript reports on
+// the runner's live harness data.
 //
 // Usage:  node tests/parity.mjs
 //
@@ -26,7 +25,7 @@
 //    within 0.5% relative (live sessions land between the two runs).
 // 6. Excluded everywhere: generatedAt/scannedAt/lastObservedAt/syncedAt
 //    (scan wall-clocks) and the whole `hosted` object (its hosted-store
-//    values do not exist in the Rust build — local store, PLAN.md P3).
+//    values do not exist in the Rust build).
 //    `timezone` is compared after canonicalisation through this process's
 //    own Intl (TS prints the ICU alias, e.g. Asia/Calcutta; chrono-land
 //    prints the IANA link target, e.g. Asia/Kolkata — same zone).
@@ -69,7 +68,7 @@ function die(message) {
 // --- 1. the oracle ---------------------------------------------------------
 
 if (!fs.existsSync(path.join(reference, 'package.json'))) {
-  die(`reference clone missing at ${reference} (docs/PLAN.md expects it gitignored)`);
+  die(`reference clone missing at ${reference}; clone tokenwhor-ts there before running this comparison`);
 }
 if (!fs.existsSync(path.join(reference, 'node_modules'))) {
   die(`the oracle has no dependencies yet — run \`bun install\` inside ${reference} first`);

@@ -13,10 +13,8 @@
 //! | [`views`] | `App.tsx` + `components/` — line builders per view |
 //! | [`app`] | `App.tsx` — state, key handling, the frame painter |
 //!
-//! Redesign in ratatui, not a port of the Ink tree (docs/PLAN.md P6): the
-//! layout engine is line-builder functions `width -> Vec<Line>` that the frame
-//! painter draws verbatim, which is what makes the width guarantee testable
-//! with `TestBackend` at 60/80/100/120/160 columns.
+//! The frame painter draws the output of width-aware line builders. Tests
+//! verify the layout with `TestBackend` at 60, 80, 100, 120, and 160 columns.
 
 pub mod app;
 pub mod footer;

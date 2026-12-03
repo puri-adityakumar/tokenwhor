@@ -1,6 +1,4 @@
-//! `tokenwhor-rs` — the headless CLI entry point (P4); the ratatui TUI
-//! arrives in P6. Binary name deliberately `tokenwhor-rs` so it never fights
-//! an installed TS `tokenwhor` on PATH (docs/PLAN.md §"Ground rules").
+//! Entry point for the headless CLI and interactive terminal viewer.
 //!
 //! Flow mirrors `apps/cli/src/index.tsx`: subcommands first, then the viewer
 //! flags (validation → env → unknown-source guard → help/html/json/card →

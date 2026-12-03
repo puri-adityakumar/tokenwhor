@@ -113,7 +113,7 @@ pub struct Cli {
 
     /// Run one harness collector in-process and print its JSON envelope to
     /// stdout. The scan's subprocess isolation re-executes the binary this
-    /// way, one child per harness (docs/PLAN.md §"Tech mapping").
+    /// way, one child per harness.
     #[arg(long, value_name = "HARNESS_ID")]
     pub collect: Option<String>,
 

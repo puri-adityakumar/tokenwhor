@@ -8,13 +8,9 @@ repository.workspace = true
 description = "Pure domain layer for tokenwhor: types, normalize, aggregate, format, history-merge, quota. No I/O."
 
 [dependencies]
-# Core is pure by contract (docs/PLAN.md §"Rust workspace"): no fs, no db, no
-# network. Beyond the serde family it uses:
-#  - indexmap: TS `Map` is insertion-ordered; IndexMap preserves that order so
-#    `--json` key order matches the TS oracle byte for byte.
-#  - chrono: `localDayKey`/`dayKey` in the TS core do implicit LOCAL-timezone
-#    math (`new Date(ms)`); chrono::Local is the Rust equivalent. Time math
-#    only — no environment access beyond the process timezone.
+# Core has no filesystem, database, or network I/O.
+# IndexMap preserves insertion order for JSON output. Chrono handles local
+# dates using the process timezone.
 serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }

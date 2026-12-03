@@ -1,6 +1,5 @@
-//! Shared test support: temp dirs that clean up after themselves. The store's
-//! gate is "unit tests on temp dirs" (docs/PLAN.md P3), so every test opens
-//! real databases on disk, never in the user's data directory.
+//! Shared test support for opening real databases in temporary directories
+//! that clean up after each test.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
