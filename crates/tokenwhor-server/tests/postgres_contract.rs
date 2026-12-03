@@ -1,12 +1,14 @@
 use axum::{
     body::{Body, to_bytes},
-    http::{Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokenwhor_core::types::{CostSource, HarnessId, TokenBreakdown};
 use tokenwhor_server::{AppState, router};
-use tokenwhor_sync::protocol::{Enrollment, UsageSnapshot};
+use tokenwhor_sync::protocol::{
+    ENROLLMENT_ATTEMPT_HEADER, ENROLLMENT_FLOOR_HEADER, Enrollment, PullResponse, UsageSnapshot,
+};
 use tower::ServiceExt;
 
 async fn call(
@@ -16,6 +18,17 @@ async fn call(
     token: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Vec<u8>) {
+    let (status, _, body) = send(app, request(method, path, token, body, None)).await;
+    (status, body)
+}
+
+fn request(
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+    attempt: Option<i64>,
+) -> Request<Body> {
     let mut request = Request::builder().method(method).uri(path);
     if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));
@@ -23,19 +36,22 @@ async fn call(
     if body.is_some() {
         request = request.header("content-type", "application/json");
     }
-    let request = request
+    if let Some(attempt) = attempt {
+        request = request.header(ENROLLMENT_ATTEMPT_HEADER, attempt);
+    }
+    request
         .body(
             body.map(|v| Body::from(v.to_string()))
                 .unwrap_or_else(Body::empty),
         )
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
-        .await
         .unwrap()
-        .to_vec();
-    (status, bytes)
+}
+
+async fn send(app: &axum::Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap().to_vec();
+    (parts.status, parts.headers, bytes)
 }
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> T {
     serde_json::from_slice(bytes).unwrap()
@@ -81,7 +97,21 @@ async fn postgres_v1_auth_revision_pull_and_revoke_contract() {
         StatusCode::UNAUTHORIZED,
         "re-enrollment rotates credential"
     );
-    let enrollment = rotated;
+    let numbered = |name, attempt| {
+        request(
+            "POST",
+            "/v1/enroll",
+            Some(owner),
+            Some(json!({"protocolVersion":1,"name":name,"installationId":rotated.device.id})),
+            Some(attempt),
+        )
+    };
+    // Hold the original request until the replacement has been accepted.
+    let delayed = numbered("delayed enrollment", 1);
+    let (status, _, bytes) = send(&app, numbered("replacement enrollment", 2)).await;
+    assert_eq!(status, StatusCode::OK);
+    let enrollment: Enrollment = decode(&bytes);
+    assert_eq!(enrollment.device.id, rotated.device.id);
     let (status, bytes) = call(
         &app,
         "GET",
@@ -91,7 +121,18 @@ async fn postgres_v1_auth_revision_pull_and_revoke_contract() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let starting_cursor: tokenwhor_sync::protocol::PullResponse = decode(&bytes);
+    let starting_cursor: PullResponse = decode(&bytes);
+    for request in [delayed, numbered("duplicate enrollment", 2)] {
+        let (status, headers, _) = send(&app, request).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(headers[ENROLLMENT_FLOOR_HEADER], "2");
+    }
+    let path = format!("/v1/pull?cursor={}&limit=200", starting_cursor.cursor);
+    let (status, bytes) = call(&app, "GET", &path, Some(&enrollment.token), None).await;
+    assert_eq!(status, StatusCode::OK, "replacement credential still works");
+    let after_delayed: PullResponse = decode(&bytes);
+    assert_eq!(after_delayed.cursor, starting_cursor.cursor);
+    assert!(after_delayed.devices.contains(&enrollment.device));
 
     let snapshot = UsageSnapshot {
         key: format!("integration-{}", enrollment.device.id),

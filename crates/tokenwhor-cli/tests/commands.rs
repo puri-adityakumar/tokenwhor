@@ -461,6 +461,7 @@ fn headless_enrollment_backfills_history_and_saves_only_the_device_token() {
             assert!(line.starts_with(path), "{line}");
             let mut content_length = 0;
             let mut authorized = false;
+            let mut enrollment_attempt = None;
             loop {
                 line.clear();
                 if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
@@ -473,12 +474,16 @@ fn headless_enrollment_backfills_history_and_saves_only_the_device_token() {
                 if name.eq_ignore_ascii_case("authorization") {
                     authorized = value.trim() == format!("Bearer {bearer}");
                 }
+                if name.eq_ignore_ascii_case(tokenwhor_sync::protocol::ENROLLMENT_ATTEMPT_HEADER) {
+                    enrollment_attempt = Some(value.trim().parse::<i64>().unwrap());
+                }
             }
             assert!(authorized);
             let mut body = vec![0; content_length];
             reader.read_exact(&mut body).unwrap();
             let response = match path {
                 "POST /v1/enroll" => {
+                    assert_eq!(enrollment_attempt, Some(1));
                     let enroll: tokenwhor_sync::protocol::EnrollRequest =
                         serde_json::from_slice(&body).unwrap();
                     assert_eq!(enroll.name, "fixture-device");

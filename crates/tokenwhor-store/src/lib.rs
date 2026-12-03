@@ -363,6 +363,41 @@ impl HistoryDb {
         )?)
     }
 
+    /// Reserve and commit an attempt before sending it, even if HTTP later fails.
+    /// The floor is the last accepted attempt reported by the target server.
+    pub fn reserve_enrollment_attempt(&self, floor: i64) -> Result<i64> {
+        use rusqlite::OptionalExtension;
+
+        let tx = self.cloud_transaction()?;
+        // This key belongs to local_device_id and survives cloud cache resets.
+        // Databases created before ordered enrollment have no key yet.
+        let previous: Option<String> = tx
+            .query_row(
+                "select value from sync_meta where key = 'enrollment_attempt'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let previous = previous
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<i64>()
+            .ok()
+            .filter(|attempt| *attempt >= 0)
+            .ok_or_else(|| StoreError::CloudConfig("invalid stored enrollment attempt".into()))?;
+        let attempt = previous
+            .max(floor)
+            .checked_add(1)
+            .ok_or_else(|| StoreError::CloudConfig("enrollment attempt limit reached".into()))?;
+        tx.execute(
+            "insert into sync_meta(key,value) values('enrollment_attempt',?1)
+             on conflict(key) do update set value=excluded.value",
+            [attempt.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(attempt)
+    }
+
     fn cloud_transaction(&self) -> Result<Transaction<'_>> {
         Ok(Transaction::new_unchecked(
             &self.conn,

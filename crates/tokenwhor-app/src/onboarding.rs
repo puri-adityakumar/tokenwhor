@@ -801,18 +801,19 @@ impl Wizard {
         let mut enrollment = None;
         if let Some(db) = &db {
             if let Some(scanned) = scanned {
-                let (cloud, name) = crate::sync::enroll_locked(
+                let (cloud, device) = crate::sync::enroll_locked(
                     dir,
                     db,
-                    self.url.clone(),
+                    &self.url,
                     &self.prefs.device,
                     &self.token,
+                    || false,
                 )?;
                 self.saved_config = Ok(Some(cloud.config().clone()));
                 self.storage = Storage::Existing;
                 self.paired = true;
                 self.token.clear();
-                enrollment = Some((cloud, name));
+                enrollment = Some((cloud, device.name));
                 db.merge_all(scanned, true).map_err(|e| e.to_string())?;
             } else if disconnect {
                 crate::sync::disconnect_locked(dir, db)?;
