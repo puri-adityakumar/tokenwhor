@@ -33,7 +33,7 @@ impl fmt::Debug for CloudConfig {
     }
 }
 
-pub fn load_config(data_dir: &Path) -> Result<Option<CloudConfig>, String> {
+fn read_config_bytes(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
     let p = config_path(data_dir);
     match fs::symlink_metadata(&p) {
         Ok(_) => {}
@@ -42,7 +42,21 @@ pub fn load_config(data_dir: &Path) -> Result<Option<CloudConfig>, String> {
     }
     ensure_private_directory(data_dir)?;
     ensure_private_file(&p)?;
-    let bytes = fs::read(&p).map_err(|_| "failed to read cloud configuration".to_string())?;
+    fs::read(&p)
+        .map(Some)
+        .map_err(|_| "failed to read cloud configuration".to_string())
+}
+
+/// Identifies the private bytes the user reviewed even when their JSON cannot be parsed.
+pub fn config_fingerprint(data_dir: &Path) -> Result<Option<[u8; 32]>, String> {
+    use sha2::{Digest, Sha256};
+    Ok(read_config_bytes(data_dir)?.map(|bytes| Sha256::digest(&bytes).into()))
+}
+
+pub fn load_config(data_dir: &Path) -> Result<Option<CloudConfig>, String> {
+    let Some(bytes) = read_config_bytes(data_dir)? else {
+        return Ok(None);
+    };
     let cfg: CloudConfig =
         serde_json::from_slice(&bytes).map_err(|_| "invalid cloud configuration".to_string())?;
     validate_url(&cfg.url)?;

@@ -236,6 +236,15 @@ fn sync_scans_the_saved_sources_and_summarizes_history_from_disabled_agents() {
         let saved = db.read_summary().unwrap().unwrap().summary;
         assert_eq!(saved.sessions, expected);
         assert_eq!(saved.tokens, i64::try_from(expected).unwrap() * 100);
+        let backup = tokenwhor_store::read_backup_file(&data.0.join("backup/local.json")).unwrap();
+        assert_eq!(
+            backup
+                .values()
+                .map(|state| state.sessions.len())
+                .sum::<usize>(),
+            saved.sessions
+        );
+        assert_eq!(backup["qwen"].quotas.len(), 1);
     }
 }
 

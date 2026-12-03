@@ -147,6 +147,7 @@ pub struct Wizard {
     storage: Storage,
     paired: bool,
     saved_config: Result<Option<CloudConfig>, String>,
+    invalid_config_fingerprint: Option<[u8; 32]>,
     disconnected: bool,
     returning: bool,
     allow_connect: bool,
@@ -199,6 +200,11 @@ impl Wizard {
             }
         });
         let existing = client::load_config(dir);
+        let invalid_config_fingerprint = if existing.is_err() {
+            client::config_fingerprint(dir).ok().flatten()
+        } else {
+            None
+        };
         let paired = match &existing {
             Ok(config) => config.is_some(),
             Err(_) => client::is_configured(dir),
@@ -220,6 +226,7 @@ impl Wizard {
             message: existing.as_ref().err().cloned().unwrap_or_default(),
             replacing_profile,
             saved_config: existing,
+            invalid_config_fingerprint,
             disconnected: false,
             url: String::new(),
             token: String::new(),
@@ -768,8 +775,17 @@ impl Wizard {
 
         let _guard = if self.storage != Storage::Existing || self.import {
             let guard = client::lock_config(dir)?;
-            let reviewed = self.saved_config.as_ref().map_err(|e| e.clone())?;
-            if client::load_config(dir)?.as_ref() != reviewed.as_ref() {
+            let current = client::load_config(dir);
+            let matches_review = match (&self.saved_config, &current) {
+                (Ok(reviewed), Ok(current)) => reviewed == current,
+                (Err(_), Err(_)) if self.storage != Storage::Existing => {
+                    self.invalid_config_fingerprint.is_some()
+                        && client::config_fingerprint(dir)? == self.invalid_config_fingerprint
+                }
+                (_, Err(error)) => return Err(error.clone()),
+                _ => false,
+            };
+            if !matches_review {
                 return Err(
                     "The saved cloud connection changed. Reopen setup to review it.".into(),
                 );
@@ -925,6 +941,32 @@ mod tests {
         assert_eq!(client::load_config(dir.path()).unwrap(), Some(rotated));
         assert!(!destination.exists());
         assert!(!wizard.take_disconnected());
+    }
+
+    #[test]
+    fn local_setup_can_remove_only_the_damaged_credential_it_reviewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = saved_config("https://fixture.example.invalid".into());
+        client::save_config(dir.path(), &cfg).unwrap();
+        let path = dir.path().join("cloud-device.json");
+        fs::write(&path, b"{bad-one").unwrap();
+        let db = dir.path().join("history.sqlite");
+        let mut before = Wizard::new_in(dir.path(), vec![], true, false, false).unwrap();
+        before.activate(Action::Local).unwrap();
+        fs::write(&path, b"{bad-two").unwrap();
+        assert!(
+            before
+                .finish_in(dir.path(), &db, &db)
+                .unwrap_err()
+                .contains("connection changed")
+        );
+        assert!(path.is_file());
+
+        let mut after = Wizard::new_in(dir.path(), vec![], true, false, false).unwrap();
+        after.activate(Action::Local).unwrap();
+        after.finish_in(dir.path(), &db, &db).unwrap();
+        assert!(after.take_disconnected());
+        assert!(client::load_config(dir.path()).unwrap().is_none());
     }
 
     #[test]

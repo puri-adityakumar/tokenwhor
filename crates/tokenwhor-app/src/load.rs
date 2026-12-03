@@ -8,11 +8,14 @@ use crate::onboarding::Preferences;
 use std::collections::BTreeMap;
 use tokenwhor_core::history_merge::dedupe_sessions;
 use tokenwhor_core::normalize::attribution_coverage;
+use tokenwhor_core::summary::DeviceSummary;
 use tokenwhor_core::types::{HarnessId, HarnessResult};
 use tokenwhor_harnesses::identity_mappings::{apply_account_mappings, read_account_mappings};
 use tokenwhor_harnesses::providers::registry::providers;
 use tokenwhor_harnesses::scan::{DEFAULT_SCAN_TIMEOUT, scan_harnesses};
-use tokenwhor_store::{HistoryDb, StoreError, data_dir, history_db_path, successful_scan_at};
+use tokenwhor_store::{
+    BackupFile, HistoryDb, StoreError, data_dir, history_db_path, successful_scan_at,
+};
 use tokenwhor_sync::{projection, protocol::DeviceInfo};
 
 /// Cloud freshness and device roster shown by JSON/TUI surfaces.
@@ -264,14 +267,15 @@ fn include_retained_sources(live: &mut Vec<HarnessResult>, db: &HistoryDb) -> Re
     Ok(())
 }
 
-/// Scan enabled agents and refresh the summary across all retained sessions.
+/// Scan enabled agents and prepare the summary and backup for all retained history.
 pub fn load_for_sync(
     db: &HistoryDb,
     timeout_ms: Option<u64>,
-) -> Result<Vec<HarnessResult>, String> {
-    let mut live = load_all(None, timeout_ms)?;
-    include_retained_sources(&mut live, db)?;
-    db.merge_all(live, true).map_err(|e| e.to_string())
+) -> Result<(DeviceSummary, BackupFile), String> {
+    let live = load_all(None, timeout_ms).map_err(|err| format!("sync failed: {err}"))?;
+    db.merge_for_sync(live)
+        .map_err(|err| format!("sync failed: {err}"))?
+        .map_err(|err| format!("local history saved; summary or backup failed: {err}"))
 }
 
 /// Scan local logs, persist them, and merge retained history. Offline disables
