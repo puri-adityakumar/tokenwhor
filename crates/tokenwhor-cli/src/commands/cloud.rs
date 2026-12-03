@@ -114,6 +114,14 @@ pub fn enroll_device(url: String, name: &str, owner_token: &str) -> i32 {
             return 1;
         }
     };
+    let dir = data_dir();
+    let guard = match client::lock_config(&dir) {
+        Ok(guard) => guard,
+        Err(error) => {
+            eprintln!("tokenwhor: {error}");
+            return 1;
+        }
+    };
     let enrollment = match client::enroll_installation(
         &url,
         owner_token,
@@ -132,13 +140,14 @@ pub fn enroll_device(url: String, name: &str, owner_token: &str) -> i32 {
         device_id: enrollment.device.id.clone(),
         token: enrollment.token,
     };
-    let cloud = match db.enroll_cloud(&data_dir(), config) {
+    let cloud = match db.enroll_cloud(&dir, config) {
         Ok(cloud) => cloud,
         Err(e) => {
             eprintln!("tokenwhor: device enrolled but local enrollment could not be saved: {e}");
             return 1;
         }
     };
+    drop(guard);
     match sync_cloud(&cloud) {
         Ok(()) => println!(
             "Enrolled {} and completed initial sync.",
@@ -223,7 +232,9 @@ fn status() -> i32 {
 fn disable() -> i32 {
     let result = (|| -> Result<(), String> {
         let db = HistoryDb::open(&history_db_path()).map_err(|e| e.to_string())?;
-        db.disable_cloud(&data_dir()).map_err(|e| e.to_string())
+        let dir = data_dir();
+        let _guard = client::lock_config(&dir)?;
+        db.disable_cloud(&dir).map_err(|e| e.to_string())
     })();
     match result {
         Ok(()) => {

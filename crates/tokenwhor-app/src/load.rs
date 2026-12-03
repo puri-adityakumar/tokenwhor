@@ -289,7 +289,20 @@ pub fn load_with_history(
         } else {
             hosted.cloud_state = "synced";
         }
-        let cache = cloud.cache().map_err(|e| e.to_string())?;
+        let cache = match cloud.cache() {
+            Ok(cache) => cache,
+            Err(StoreError::CloudBindingChanged) if hosted.includes_local() => {
+                let selector = std::mem::take(&mut hosted.selected_device);
+                *hosted = HostedInfo {
+                    selected_device: selector,
+                    cloud_state: "error",
+                    error: Some(StoreError::CloudBindingChanged.to_string()),
+                    ..HostedInfo::off()
+                };
+                return Ok(loaded);
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         hosted.devices = cache.devices;
         let remote = cache.remote_sessions;
         hosted.last_sync_at = cache.last_sync_at;

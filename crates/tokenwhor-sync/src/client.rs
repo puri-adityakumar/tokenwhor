@@ -78,6 +78,41 @@ fn config_path(p: &Path) -> PathBuf {
     p.join(CONFIG_FILE)
 }
 
+fn open_config_lock(data_dir: &Path) -> Result<fs::File, String> {
+    ensure_private_directory(data_dir)?;
+    let path = data_dir.join("cloud-device.lock");
+    if fs::symlink_metadata(&path).is_ok() {
+        ensure_private_file(&path)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| "could not open cloud config lock")?;
+    Ok(file)
+}
+
+pub fn lock_config(data_dir: &Path) -> Result<fs::File, String> {
+    let file = open_config_lock(data_dir)?;
+    file.lock()
+        .map_err(|_| "could not lock cloud configuration")?;
+    Ok(file)
+}
+
+pub fn try_lock_config(data_dir: &Path) -> Result<Option<fs::File>, String> {
+    let file = open_config_lock(data_dir)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(_)) => Err("could not lock cloud configuration".into()),
+    }
+}
+
 #[cfg(unix)]
 fn ensure_private_directory(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

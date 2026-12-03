@@ -245,6 +245,10 @@ pub struct CloudCache {
 }
 
 impl BoundCloud<'_> {
+    pub fn config_directory(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub fn config(&self) -> &CloudConfig {
         &self.config
     }
