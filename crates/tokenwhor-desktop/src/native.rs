@@ -263,7 +263,9 @@ fn open_dashboard(harness: Option<HarnessId>, cx: &mut App) -> bool {
             #[cfg(target_os = "linux")]
             {
                 window.set_app_id("TokenWhor");
-                window.set_window_title("Tokenwhor");
+                if gpui::guess_compositor() != "X11" {
+                    window.set_window_title("Tokenwhor");
+                }
             }
             cx.new(|cx| {
                 let mut dashboard = Dashboard::new(usage.clone(), false, window, cx);
@@ -291,6 +293,8 @@ fn open_dashboard(harness: Option<HarnessId>, cx: &mut App) -> bool {
             }
             #[cfg(not(target_os = "macos"))]
             let _ = window.update(cx, |_, window, _| window.activate_window());
+            #[cfg(target_os = "linux")]
+            tray::set_x11_title("Tokenwhor", cx);
             true
         }
         Err(error) => {
@@ -357,7 +361,9 @@ fn toggle_widget(anchor: Anchor, cx: &mut App) {
             #[cfg(target_os = "linux")]
             {
                 window.set_app_id("TokenWhor");
-                window.set_window_title("Tokenwhor Widget");
+                if gpui::guess_compositor() != "X11" {
+                    window.set_window_title("Tokenwhor Widget");
+                }
             }
             #[cfg(target_os = "windows")]
             tray::position_panel(window, anchor);
@@ -367,6 +373,8 @@ fn toggle_widget(anchor: Anchor, cx: &mut App) {
         Ok(window) => {
             cx.global_mut::<Windows>().popup = Some(window);
             let _ = window.update(cx, |_, window, _| window.activate_window());
+            #[cfg(target_os = "linux")]
+            tray::set_x11_title("Tokenwhor Widget", cx);
             usage.update(cx, Usage::refresh_if_stale);
         }
         Err(error) => eprintln!("tokenwhor-desktop: {error}"),

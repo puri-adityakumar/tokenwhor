@@ -12,13 +12,14 @@ use tokenwhor_sync::{
 };
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+pub const SYNC_BUSY: &str = "Another sync or enrollment is in progress.";
 const STARTUP_BUDGET: Duration = Duration::from_secs(8);
 pub(crate) const SYNC_PENDING: &str = "Sync is in progress. Refresh to continue.";
 
 /// Shared bounded push/pull operation used by enrollment, explicit sync and
 /// viewer startup. Pending local changes remain queued after network errors.
 pub fn sync_cloud(cloud: &BoundCloud<'_>) -> Result<(), String> {
-    let _guard = client::lock_config(cloud.config_directory())?;
+    let _guard = client::try_lock_config(cloud.config_directory())?.ok_or(SYNC_BUSY)?;
     sync_locked_cloud(cloud)
 }
 
@@ -193,6 +194,35 @@ mod tests {
         let result = sync_cloud(&cloud);
         std::fs::remove_dir_all(root).unwrap();
         result
+    }
+
+    #[test]
+    fn busy_enrollment_defers_refresh_before_reading_or_sending_changes() {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let dir =
+            std::env::temp_dir().join(format!("tokenwhor-sync-busy-{}-{port}", std::process::id()));
+        let db = HistoryDb::open_in_memory().unwrap();
+        let cloud = db
+            .enroll_cloud(
+                &dir,
+                CloudConfig {
+                    url: format!("http://127.0.0.1:{port}"),
+                    device_id: "local".into(),
+                    token: "fixture".into(),
+                },
+            )
+            .unwrap();
+        let guard = client::lock_config(&dir).unwrap();
+        assert_eq!(sync_cloud(&cloud).unwrap_err(), SYNC_BUSY);
+        socket.set_nonblocking(true).unwrap();
+        assert_eq!(
+            socket.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(guard);
+        assert!(client::try_lock_config(&dir).unwrap().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn mock_response(body: Vec<u8>, status: &str) -> (String, thread::JoinHandle<()>) {

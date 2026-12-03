@@ -367,11 +367,12 @@ pub(crate) fn load_observing_devices(
         if offline_requested(options.offline) {
             hosted.cloud_state = "offline";
         } else if let Err(error) = crate::sync::sync_cloud(&cloud) {
-            hosted.cloud_state = if error == crate::sync::SYNC_PENDING {
-                "pending"
-            } else {
-                "offline-cache"
-            };
+            hosted.cloud_state =
+                if error == crate::sync::SYNC_PENDING || error == crate::sync::SYNC_BUSY {
+                    "pending"
+                } else {
+                    "offline-cache"
+                };
             hosted.error = Some(error);
         } else {
             hosted.cloud_state = "synced";
@@ -379,6 +380,12 @@ pub(crate) fn load_observing_devices(
         let cache = match cloud.cache() {
             Ok(cache) => cache,
             Err(err) if hosted.includes_local() => {
+                if matches!(err, StoreError::CloudBindingChanged) {
+                    *hosted = HostedInfo {
+                        selected_device: device_selector.into(),
+                        ..HostedInfo::off()
+                    };
+                }
                 hosted.cloud_state = "error";
                 hosted.error = Some(err.to_string());
                 observe(local, &[], hosted);
