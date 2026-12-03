@@ -18,16 +18,35 @@ use ratatui::{
 use std::io;
 use tokenwhor_app::onboarding::{Action, Page, Preferences, STEP, Wizard};
 
-pub fn run(args: &CliArgs) -> Result<Option<Preferences>, String> {
+pub fn run(args: &mut CliArgs) -> Result<bool, String> {
     let _guard = TerminalGuard::enable().map_err(|e| e.to_string())?;
     let mut terminal =
         Terminal::new(CrosstermBackend::new(io::stdout())).map_err(|e| e.to_string())?;
-    show(args, &mut terminal)
+    Ok(show(args, &mut terminal)?.apply(args))
 }
-pub fn show(
+
+pub(super) struct SetupOutcome {
+    preferences: Option<Preferences>,
+    disconnected: bool,
+}
+
+impl SetupOutcome {
+    pub(super) fn apply(self, args: &mut CliArgs) -> bool {
+        let changed = self.preferences.is_some() || self.disconnected;
+        if let Some(prefs) = self.preferences {
+            args.local_sources = Some(prefs.sources);
+        }
+        if self.disconnected && !matches!(args.device.as_str(), "all" | "this") {
+            args.device = "all".into();
+        }
+        changed
+    }
+}
+
+pub(super) fn show(
     args: &CliArgs,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-) -> Result<Option<Preferences>, String> {
+) -> Result<SetupOutcome, String> {
     let mut wizard = Wizard::new(
         tokenwhor_app::load::offline_requested(args.offline),
         args.no_history,
@@ -40,7 +59,10 @@ pub fn show(
             .execute(DisableBracketedPaste)
             .map_err(|e| e.to_string())?;
     }
-    result.map(|done| done.then_some(wizard.prefs))
+    result.map(|done| SetupOutcome {
+        disconnected: wizard.take_disconnected(),
+        preferences: done.then_some(wizard.prefs),
+    })
 }
 fn interact(
     w: &mut Wizard,
@@ -187,5 +209,31 @@ fn interact(
         if let Err(e) = result {
             w.message = e;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_committed_disconnect_resets_the_remote_selector_even_without_saved_preferences() {
+        let mut args = CliArgs {
+            device: "remote-device".into(),
+            ..CliArgs::default()
+        };
+        let cancelled = SetupOutcome {
+            preferences: None,
+            disconnected: false,
+        };
+        assert!(!cancelled.apply(&mut args));
+        assert_eq!(args.device, "remote-device");
+
+        let disconnected = SetupOutcome {
+            preferences: None,
+            disconnected: true,
+        };
+        assert!(disconnected.apply(&mut args));
+        assert_eq!(args.device, "all");
     }
 }

@@ -1064,8 +1064,8 @@ pub fn run(args: &super::super::cli::CliArgs, argv: &[String]) -> Result<(), Str
             Ok(Msg::Key(key)) => {
                 let key = filter_key_event(key);
                 if key.is_some_and(|k| k.code == crossterm::event::KeyCode::F(2)) {
-                    if let Some(prefs) = super::setup::show(args, &mut terminal)? {
-                        viewer_args.local_sources = Some(prefs.sources);
+                    viewer_args.device.clone_from(&app.options.device);
+                    if super::setup::show(&viewer_args, &mut terminal)?.apply(&mut viewer_args) {
                         (tx, rx) = mpsc::channel();
                         app = App::for_terminal(&viewer_args, level);
                         app.scan(&tx);

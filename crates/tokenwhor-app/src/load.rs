@@ -4,6 +4,7 @@
 //!
 //! Local history is primary; opt-in cloud data is read from a separate cache.
 
+use crate::onboarding::Preferences;
 use std::collections::BTreeMap;
 use tokenwhor_core::history_merge::dedupe_sessions;
 use tokenwhor_core::normalize::attribution_coverage;
@@ -126,15 +127,14 @@ fn env_scan_timeout() -> Option<u64> {
         .map(|n| n.ceil() as u64)
 }
 
-/// Load every provider, degrading per harness (TS `loadAll`): scan in
-/// isolated child processes, apply explicit account mappings, dedupe
-/// sessions so one session counted twice never reaches an aggregate.
+/// Scan the requested or saved sources, falling back to every provider.
 pub fn load_all(
     only: Option<&[HarnessId]>,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<HarnessResult>, String> {
-    let prefs = crate::onboarding::Preferences::load()?;
-    load_with_paths(only, timeout_ms, prefs.as_ref().map(|p| &p.paths))
+    let prefs = Preferences::load()?;
+    let selected = only.or_else(|| prefs.as_ref().map(|p| p.sources.as_slice()));
+    load_with_paths(selected, timeout_ms, prefs.as_ref().map(|p| &p.paths))
 }
 
 pub(crate) fn load_with_paths(
@@ -264,6 +264,16 @@ fn include_retained_sources(live: &mut Vec<HarnessResult>, db: &HistoryDb) -> Re
     Ok(())
 }
 
+/// Scan enabled agents and refresh the summary across all retained sessions.
+pub fn load_for_sync(
+    db: &HistoryDb,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<HarnessResult>, String> {
+    let mut live = load_all(None, timeout_ms)?;
+    include_retained_sources(&mut live, db)?;
+    db.merge_all(live, true).map_err(|e| e.to_string())
+}
+
 /// Scan local logs, persist them, and merge retained history. Offline disables
 /// cloud networking at the caller; local history stays available. `no_history`
 /// is the explicit live-only mode.
@@ -297,7 +307,11 @@ pub(crate) fn load_observing_devices(
     ),
 ) -> Result<LoadedHistory, String> {
     let only = options.only.as_deref();
-    let scan_sources = only.or(options.local_sources.as_deref());
+    let prefs = Preferences::load()?;
+    let scan_sources = only
+        .or(options.local_sources.as_deref())
+        .or_else(|| prefs.as_ref().map(|p| p.sources.as_slice()));
+    let paths = prefs.as_ref().map(|p| &p.paths);
     let scan_timeout_ms = options.scan_timeout_ms;
     let device_selector = options.device.as_str();
     let device_selector = if device_selector.is_empty() {
@@ -313,14 +327,14 @@ pub(crate) fn load_observing_devices(
         if device_selector != "all" && device_selector != "this" {
             return Err("--device selection requires retained history".into());
         }
-        let local = load_all(scan_sources, scan_timeout_ms)?;
+        let local = load_with_paths(scan_sources, scan_timeout_ms, paths)?;
         observe(&local, &[], &hosted);
         return Ok(LoadedHistory::from_local(local, hosted));
     }
     let db = HistoryDb::open(&history_db_path())
         .map_err(|err| format!("local history unavailable: {err}"))?;
-    let mut live = load_all(scan_sources, scan_timeout_ms)?;
-    if only.is_none() && options.local_sources.is_some() {
+    let mut live = load_with_paths(scan_sources, scan_timeout_ms, paths)?;
+    if only.is_none() {
         include_retained_sources(&mut live, &db)?;
     }
     let mut loaded = LoadedHistory::from_local(merge_history(live, &db, true), hosted);

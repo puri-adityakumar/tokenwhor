@@ -8,7 +8,7 @@ use std::{
 };
 use tokenwhor_core::types::{HarnessId, ProviderInfo};
 use tokenwhor_harnesses::providers::providers;
-use tokenwhor_store::{data_dir, legacy_history_path};
+use tokenwhor_store::{HistoryDb, data_dir, history_db_path, legacy_history_path};
 use tokenwhor_sync::client::{self, CloudConfig, HttpClient};
 
 pub const STEP: &str = include_str!("../assets/step.txt");
@@ -146,7 +146,8 @@ pub struct Wizard {
     token: String,
     storage: Storage,
     paired: bool,
-    existing_url: Option<String>,
+    saved_config: Result<Option<CloudConfig>, String>,
+    disconnected: bool,
     returning: bool,
     allow_connect: bool,
     no_history: bool,
@@ -198,7 +199,10 @@ impl Wizard {
             }
         });
         let existing = client::load_config(dir);
-        let paired = matches!(&existing, Ok(Some(_))) || client::is_configured(dir);
+        let paired = match &existing {
+            Ok(config) => config.is_some(),
+            Err(_) => client::is_configured(dir),
+        };
         let mut w = Self {
             page: if returning {
                 Page::Settings
@@ -215,7 +219,8 @@ impl Wizard {
             input: String::new(),
             message: existing.as_ref().err().cloned().unwrap_or_default(),
             replacing_profile,
-            existing_url: existing.ok().flatten().map(|config| config.url),
+            saved_config: existing,
+            disconnected: false,
             url: String::new(),
             token: String::new(),
             storage: if paired {
@@ -374,15 +379,20 @@ impl Wizard {
         match self.storage {
             Storage::Local => "Local only",
             Storage::Connect => &self.url,
-            Storage::Existing => self
-                .existing_url
-                .as_deref()
-                .unwrap_or("Saved server connection"),
+            Storage::Existing => self.connected_server().unwrap_or("Saved server connection"),
         }
     }
     pub fn connected_server(&self) -> Option<&str> {
-        self.paired
-            .then(|| self.existing_url.as_deref().unwrap_or("Saved connection"))
+        self.paired.then(|| {
+            self.saved_config
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map_or("Saved connection", |config| config.url.as_str())
+        })
+    }
+    pub fn take_disconnected(&mut self) -> bool {
+        std::mem::take(&mut self.disconnected)
     }
     pub fn has_changes(&self, saved: &Preferences) -> bool {
         &self.prefs != saved
@@ -721,7 +731,13 @@ impl Wizard {
         Ok(())
     }
     pub fn finish(&mut self) -> Result<(), String> {
+        let legacy = self.import.then(legacy_history_path).unwrap_or_default();
+        self.finish_in(&data_dir(), &history_db_path(), &legacy)
+    }
+
+    fn finish_in(&mut self, dir: &Path, destination: &Path, legacy: &Path) -> Result<(), String> {
         self.message.clear();
+        let disconnect = self.storage == Storage::Local && self.paired;
         if self.storage == Storage::Connect {
             if !self.allow_connect {
                 return Err("Enrollment requires networking and retained history.".into());
@@ -729,40 +745,78 @@ impl Wizard {
             if self.url.is_empty() || self.token.is_empty() {
                 return Err("Enter a server URL and owner token first.".into());
             }
-        } else if self.storage == Storage::Local && self.paired && self.no_history {
+            crate::sync::validate_enrollment(&self.url, &self.prefs.device).map_err(|(_, e)| e)?;
+        } else if disconnect && self.no_history {
             return Err("Disconnecting requires retained history.".into());
         }
-        let dir = data_dir();
         let save_error = |e| format!("Cannot save local profile: {e}");
-        let profile = self.prefs.stage(&dir).map_err(save_error)?;
-        if self.import {
-            crate::import::import(&legacy_history_path()).map_err(|(_, e)| e.to_string())?;
-            self.import = false;
-        }
-        if self.storage == Storage::Connect {
-            let enrollment = crate::sync::enroll(
-                self.url.clone(),
-                &self.prefs.device,
-                &self.token,
+        let profile = self.prefs.stage(dir).map_err(save_error)?;
+        let imported = if self.import {
+            crate::import::prepare(legacy, destination).map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
+        let scanned = if self.storage == Storage::Connect {
+            Some(crate::load::load_with_paths(
                 Some(&self.prefs.sources),
+                None,
                 Some(&self.prefs.paths),
-            )
-            .map_err(|(_, e)| e)?;
-            self.existing_url = Some(self.url.clone());
-            self.storage = Storage::Existing;
-            self.paired = true;
-            self.token.clear();
-            self.message = match enrollment {
+            )?)
+        } else {
+            None
+        };
+
+        let _guard = if self.storage != Storage::Existing || self.import {
+            let guard = client::lock_config(dir)?;
+            let reviewed = self.saved_config.as_ref().map_err(|e| e.clone())?;
+            if client::load_config(dir)?.as_ref() != reviewed.as_ref() {
+                return Err(
+                    "The saved cloud connection changed. Reopen setup to review it.".into(),
+                );
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        let db = (scanned.is_some() || disconnect || !imported.is_empty())
+            .then(|| HistoryDb::open(destination).map_err(|e| e.to_string()))
+            .transpose()?;
+        let mut enrollment = None;
+        if let Some(db) = &db {
+            if let Some(scanned) = scanned {
+                let (config, name) = crate::sync::enroll_locked(
+                    dir,
+                    db,
+                    self.url.clone(),
+                    &self.prefs.device,
+                    &self.token,
+                )?;
+                self.saved_config = Ok(Some(config.clone()));
+                self.storage = Storage::Existing;
+                self.paired = true;
+                self.token.clear();
+                enrollment = Some((config, name));
+                db.merge_all(scanned, true).map_err(|e| e.to_string())?;
+            } else if disconnect {
+                crate::sync::disconnect_locked(dir, db)?;
+                self.saved_config = Ok(None);
+                self.paired = false;
+                self.disconnected = true;
+            }
+            if !imported.is_empty() {
+                db.merge_all(imported, true).map_err(|e| e.to_string())?;
+            }
+        }
+        self.import = false;
+        Preferences::install(profile, dir).map_err(save_error)?;
+        self.replacing_profile = false;
+        if let (Some(db), Some((config, name))) = (&db, enrollment) {
+            self.message = match crate::sync::finish_initial_sync(db, &config, &name) {
                 crate::sync::Enrollment::Synced(message)
                 | crate::sync::Enrollment::Pending(message) => message,
             };
-        } else if self.storage == Storage::Local && self.paired {
-            crate::sync::disconnect()?;
-            self.paired = false;
-            self.existing_url = None;
         }
-        Preferences::install(profile, &dir).map_err(save_error)?;
-        self.replacing_profile = false;
         Ok(())
     }
 }
@@ -813,6 +867,133 @@ fn path_found(agent: &ProviderInfo, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved_config(url: String) -> CloudConfig {
+        CloudConfig {
+            url,
+            token: "fixture-device-token".into(),
+            device_id: "fixture".into(),
+        }
+    }
+
+    fn import_fixture(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("earlier-history.json");
+        let backup = serde_json::json!({
+            "version": 1,
+            "deviceId": "fixture",
+            "exportedAt": "",
+            "harnesses": {
+                "grok": {
+                    "sessions": [["fixture", {"session": tokenwhor_core::testing::s(100), "observedAt": 1}]],
+                    "quotas": []
+                }
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&backup).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn disconnect_rechecks_the_reviewed_token_under_lock_before_importing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = saved_config("https://fixture.example.invalid".into());
+        client::save_config(dir.path(), &config).unwrap();
+        let source = import_fixture(dir.path());
+        let destination = dir.path().join("history-v2.sqlite");
+        let mut wizard = Wizard::new_in(dir.path(), vec![], true, false, false).unwrap();
+        wizard.activate(Action::Local).unwrap();
+        wizard.activate(Action::Import).unwrap();
+
+        let guard = client::lock_config(dir.path()).unwrap();
+        let rotated = CloudConfig {
+            token: "rotated-fixture-token".into(),
+            ..config
+        };
+        std::thread::scope(|scope| {
+            let finish = scope.spawn(|| wizard.finish_in(dir.path(), &destination, &source));
+            client::save_config(dir.path(), &rotated).unwrap();
+            drop(guard);
+            assert!(
+                finish
+                    .join()
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("connection changed")
+            );
+        });
+
+        assert_eq!(client::load_config(dir.path()).unwrap(), Some(rotated));
+        assert!(!destination.exists());
+        assert!(!wizard.take_disconnected());
+    }
+
+    #[test]
+    fn failed_enrollment_leaves_the_previous_backend_without_imported_rows() {
+        use std::{io::Read, net::TcpListener, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = saved_config("https://fixture.example.invalid".into());
+        client::save_config(dir.path(), &config).unwrap();
+        let source = import_fixture(dir.path());
+        let destination = dir.path().join("history-v2.sqlite");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut wizard = Wizard::new_in(dir.path(), vec![], true, false, false).unwrap();
+        wizard.activate(Action::Connect).unwrap();
+        wizard.activate(Action::Import).unwrap();
+        wizard.url = format!("http://{}", listener.local_addr().unwrap());
+        wizard.token = "fixture-owner-token".into();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 512];
+            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                let n = stream.read(&mut buffer).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buffer[..n]);
+            }
+            assert!(request.starts_with(b"POST /v1/enroll "));
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let error = wizard
+            .finish_in(dir.path(), &destination, &source)
+            .unwrap_err();
+        assert_eq!(error, "enrollment failed: cloud request returned HTTP 503");
+        server.join().unwrap();
+        assert_eq!(client::load_config(dir.path()).unwrap(), Some(config));
+        let db = HistoryDb::open(&destination).unwrap();
+        assert!(db.read_all_state().unwrap().is_empty());
+        assert_eq!(db.pending_change_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn disconnect_imports_locally_and_rejects_a_sync_using_the_previous_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = saved_config("https://fixture.example.invalid".into());
+        client::save_config(dir.path(), &config).unwrap();
+        let source = import_fixture(dir.path());
+        let destination = dir.path().join("history-v2.sqlite");
+        let mut wizard = Wizard::new_in(dir.path(), vec![], true, false, false).unwrap();
+        wizard.activate(Action::Local).unwrap();
+        wizard.activate(Action::Import).unwrap();
+        wizard.finish_in(dir.path(), &destination, &source).unwrap();
+
+        let db = HistoryDb::open(&destination).unwrap();
+        assert!(client::load_config(dir.path()).unwrap().is_none());
+        assert!(wizard.take_disconnected());
+        assert!(!wizard.take_disconnected());
+        assert_eq!(db.pending_change_count().unwrap(), 1);
+        let session = &db.read_state("grok").unwrap().sessions[0].session;
+        assert_eq!(session.harness.as_str(), "grok");
+        assert_eq!(
+            crate::sync::sync_cloud(&db, &config).unwrap_err(),
+            "cloud configuration changed before sync"
+        );
+    }
 
     #[test]
     fn setup_can_replace_an_invalid_profile_without_overwriting_it_on_open() {

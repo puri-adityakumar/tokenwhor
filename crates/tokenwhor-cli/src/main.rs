@@ -134,12 +134,9 @@ fn run_viewer(cli: &Cli) {
 
     let plain = std::env::args_os().len() == 1;
     if args.setup || (plain && saved.is_none()) {
-        let prefs = setup::run(&args);
-        match prefs {
-            Ok(Some(p)) => {
-                args.local_sources = Some(p.sources);
-            }
-            Ok(None) => return,
+        match setup::run(&mut args) {
+            Ok(true) => {}
+            Ok(false) => return,
             Err(e) => {
                 eprintln!("tokenwhor: {e}");
                 std::process::exit(1);

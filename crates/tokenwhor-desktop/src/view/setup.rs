@@ -83,11 +83,16 @@ impl Dashboard {
                 let (mut wizard, result) = task.await;
                 let _ = this.update(cx, |this, cx| {
                     this.saving_setup = None;
+                    let disconnected = wizard.take_disconnected();
                     match result {
                         Ok(()) if !save => this.setup = Some(wizard),
                         Ok(()) => {
-                            this.usage
-                                .update(cx, |u, cx| u.apply_profile(&wizard.prefs, cx));
+                            this.usage.update(cx, |u, cx| {
+                                if disconnected {
+                                    u.reset_remote_device();
+                                }
+                                u.apply_profile(&wizard.prefs, cx);
+                            });
                             let returning = this.profile.is_some();
                             this.profile = Some(wizard.prefs.clone());
                             if returning {
@@ -102,6 +107,12 @@ impl Dashboard {
                             }
                         }
                         Err(e) => {
+                            if disconnected {
+                                this.usage.update(cx, |u, cx| {
+                                    u.reset_remote_device();
+                                    u.restart(this.profile.as_ref(), cx);
+                                });
+                            }
                             wizard.message = e;
                             this.setup = Some(wizard);
                         }

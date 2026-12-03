@@ -24,8 +24,8 @@
 // 5. VOLATILE phase — same run shape for the volatile sources, compared
 //    within 0.5% relative (live sessions land between the two runs).
 // 6. Excluded everywhere: generatedAt/scannedAt/lastObservedAt/syncedAt
-//    (scan wall-clocks) and the whole `hosted` object (its hosted-store
-//    values do not exist in the Rust build).
+//    (scan wall-clocks). Rust also adds source scan health and device-sync
+//    metadata to the older schema. Shared fields are compared on both sides.
 //    `timezone` is compared after canonicalisation through this process's
 //    own Intl (TS prints the ICU alias, e.g. Asia/Calcutta; chrono-land
 //    prints the IANA link target, e.g. Asia/Kolkata — same zone).
@@ -228,7 +228,11 @@ function compare(ts, rsValue, path, mode, diffs) {
     }
     for (const k of rsKeys) {
       if (EXCLUDED_KEYS.has(k)) continue;
-      if (!tsKeys.has(k)) diffs.add([...path, k], 'extra-in-rs', null, '<present>');
+      if (tsKeys.has(k)) continue;
+      const deviceField = path.length === 1 && path[0] === 'hosted'
+        && ['selectedDevice', 'pendingChanges', 'error'].includes(k);
+      const scanField = path.length === 3 && path[0] === 'harnesses' && k === 'lastSuccessfulScanAt';
+      if (!deviceField && !scanField) diffs.add([...path, k], 'extra-in-rs', null, '<present>');
     }
     for (const k of tsKeys) {
       if (EXCLUDED_KEYS.has(k) || !rsKeys.has(k)) continue;

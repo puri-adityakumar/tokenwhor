@@ -1,39 +1,8 @@
 use std::{fs, io, path::Path};
 
-use tokenwhor_core::normalize::now_ms;
-use tokenwhor_core::types::{
-    CoverageStatus, HarnessCoverage, HarnessId, HarnessResult, TokenBreakdown, total_tokens,
-};
-use tokenwhor_store::legacy::{ImportBucket, ImportRows};
+use tokenwhor_core::types::{HarnessId, HarnessResult, TokenBreakdown, total_tokens};
+use tokenwhor_store::legacy::{ImportRows, import_result};
 use tokenwhor_store::{HistoryDb, StoreError, read_backup_file, read_legacy_sqlite};
-
-/// One import bucket as the `HarnessResult` the merge consumes (TS
-/// import.ts:56): not installed, no data path, coverage `missing`, counts
-/// zeroed — the stored rows are the whole story, and normalization would
-/// invent facts about a source that was never scanned.
-fn import_result(id: String, bucket: ImportBucket) -> HarnessResult {
-    HarnessResult {
-        id: HarnessId(id.clone()),
-        name: id,
-        data_path: String::new(),
-        installed: false,
-        sessions: bucket.sessions,
-        error: None,
-        coverage: Some(HarnessCoverage {
-            status: CoverageStatus::Missing,
-            scanned_at: if bucket.at != 0 { bucket.at } else { now_ms() },
-            fresh_sessions: 0,
-            retained_sessions: 0,
-            skipped_records: 0,
-            provider_tokens: 0,
-            account_tokens: 0,
-            model_tokens: 0,
-            last_observed_at: None,
-            history_error: None,
-        }),
-        quotas: Some(bucket.quotas),
-    }
-}
 
 fn read_rows(path: &Path) -> Result<ImportRows, StoreError> {
     // A JSON suffix identifies a backup. Other sources are legacy SQLite.
@@ -93,18 +62,8 @@ fn validate_rows(rows: &ImportRows) -> Result<(), StoreError> {
     let sessions = rows.values().flat_map(|bucket| &bucket.sessions);
     checked_sum(sessions.map(|session| &session.tokens))?;
     for (id, bucket) in rows {
-        if id.trim().is_empty()
-            || id.chars().any(char::is_control)
-            || bucket
-                .sessions
-                .iter()
-                .any(|session| session.harness.as_str() != id)
-            || bucket
-                .quotas
-                .iter()
-                .any(|quota| quota.harness.as_str() != id)
-        {
-            return Err(invalid_data("Import contains inconsistent harness IDs."));
+        if id.trim().is_empty() || id.chars().any(char::is_control) {
+            return Err(invalid_data("Import contains an invalid harness ID."));
         }
         for session in &bucket.sessions {
             checked_sum(session.models.iter().map(|model| &model.tokens))?;
@@ -124,16 +83,19 @@ pub fn import(path: &Path) -> Result<ImportSummary, (i32, StoreError)> {
     import_to(path, &destination)
 }
 
-fn import_to(path: &Path, destination: &Path) -> Result<ImportSummary, (i32, StoreError)> {
-    verify_source(path, destination).map_err(|e| (2, e))?;
-    let rows = read_rows(path).map_err(|e| (2, e))?;
-    validate_rows(&rows).map_err(|e| (2, e))?;
-    let results: Vec<_> = rows
+pub(crate) fn prepare(path: &Path, destination: &Path) -> Result<Vec<HarnessResult>, StoreError> {
+    verify_source(path, destination)?;
+    let rows = read_rows(path)?;
+    validate_rows(&rows)?;
+    Ok(rows
         .into_iter()
         .filter(|(_, bucket)| !bucket.sessions.is_empty() || !bucket.quotas.is_empty())
-        .map(|(id, b)| import_result(id, b))
-        .collect();
-    let sessions = results.iter().map(|r| r.sessions.len()).sum();
+        .map(|(id, bucket)| import_result(id, bucket))
+        .collect())
+}
+
+fn import_to(path: &Path, destination: &Path) -> Result<ImportSummary, (i32, StoreError)> {
+    let results = prepare(path, destination).map_err(|e| (2, e))?;
     if results.is_empty() {
         return Ok(ImportSummary {
             sessions: 0,
@@ -142,6 +104,7 @@ fn import_to(path: &Path, destination: &Path) -> Result<ImportSummary, (i32, Sto
         });
     }
     let db = HistoryDb::open(destination).map_err(|e| (1, e))?;
+    let sessions = results.iter().map(|r| r.sessions.len()).sum();
     let harnesses = results.iter().map(|r| r.id.clone()).collect();
     let merged = db.merge_all(results, true).map_err(|e| (1, e))?;
     let tokens = merged

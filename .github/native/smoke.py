@@ -403,9 +403,8 @@ def check_desktop(binary, env, evidence, timings):
     desktop = Desktop()
     start = time.perf_counter()
     with launch(binary, [], env, evidence, "first-launch", defaults=[]) as process:
-        welcome = check_frame(desktop, process, "Tokenwhor", "desktop-welcome", evidence,
-                              "Get started", click="Get started")
-        desktop.click(welcome)
+        check_frame(desktop, process, "Tokenwhor", "desktop-welcome", evidence, "See token usage")
+        desktop.key("{ENTER}" if WINDOWS else "Return")
         for label, title in (("storage", "Keep it local"), ("agents", "Which agents"),
                              ("profile", "Make this device yours")):
             check_frame(desktop, process, "Tokenwhor", f"desktop-{label}", evidence, title)

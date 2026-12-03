@@ -1,5 +1,10 @@
 //! Bounded cloud refresh for interactive viewers and explicit sync commands.
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    time::{Duration, Instant},
+};
+use tokenwhor_core::types::HarnessId;
 use tokenwhor_store::HistoryDb;
 use tokenwhor_sync::{
     client::{self, CloudConfig, HttpClient},
@@ -93,60 +98,87 @@ pub fn enroll(
     url: String,
     name: &str,
     owner_token: &str,
-    only: Option<&[tokenwhor_core::types::HarnessId]>,
-    paths: Option<&std::collections::BTreeMap<String, String>>,
+    only: Option<&[HarnessId]>,
+    paths: Option<&BTreeMap<String, String>>,
 ) -> Result<Enrollment, (i32, String)> {
-    if name.trim().is_empty() {
-        return Err((2, "--name must not be empty".into()));
-    }
-    let validation = CloudConfig {
-        url: url.clone(),
-        device_id: "validation".into(),
-        token: "validation".into(),
+    validate_enrollment(&url, name)?;
+    let prefs = if only.is_none() || paths.is_none() {
+        crate::onboarding::Preferences::load().map_err(|e| (1, e))?
+    } else {
+        None
     };
-    HttpClient::new(&validation, REQUEST_TIMEOUT).map_err(|e| (2, e))?;
+    let only = only.or_else(|| prefs.as_ref().map(|p| p.sources.as_slice()));
+    let paths = paths.or_else(|| prefs.as_ref().map(|p| &p.paths));
+    let scanned = crate::load::load_with_paths(only, None, paths).map_err(|e| (1, e))?;
     let db =
         HistoryDb::open(&tokenwhor_store::history_db_path()).map_err(|e| (1, e.to_string()))?;
-    let scanned = crate::load::load_with_paths(only, None, paths).map_err(|e| (1, e))?;
+    let data_dir = tokenwhor_store::data_dir();
+    let _guard = client::lock_config(&data_dir).map_err(|e| (1, e))?;
     db.merge_all(scanned, true).map_err(|e| {
         (
             1,
             format!("enrollment stopped; local history was not retained: {e}"),
         )
     })?;
-    let data_dir = tokenwhor_store::data_dir();
-    let _guard = client::lock_config(&data_dir).map_err(|e| (1, e))?;
-    let id = db.device_id().map_err(|e| (1, e.to_string()))?;
+    let (config, enrolled_name) =
+        enroll_locked(&data_dir, &db, url, name, owner_token).map_err(|e| (1, e))?;
+    Ok(finish_initial_sync(&db, &config, &enrolled_name))
+}
+
+pub(crate) fn validate_enrollment(url: &str, name: &str) -> Result<(), (i32, String)> {
+    if name.trim().is_empty() {
+        return Err((2, "--name must not be empty".into()));
+    }
+    let validation = CloudConfig {
+        url: url.into(),
+        device_id: "validation".into(),
+        token: "validation".into(),
+    };
+    HttpClient::new(&validation, REQUEST_TIMEOUT)
+        .map(|_| ())
+        .map_err(|e| (2, e))
+}
+
+/// The caller holds the cloud configuration lock and has checked the saved connection.
+pub(crate) fn enroll_locked(
+    dir: &Path,
+    db: &HistoryDb,
+    url: String,
+    name: &str,
+    owner_token: &str,
+) -> Result<(CloudConfig, String), String> {
+    let id = db.device_id().map_err(|e| e.to_string())?;
     let enrollment =
         client::enroll_installation(&url, owner_token, name, Some(&id), REQUEST_TIMEOUT)
-            .map_err(|e| (1, format!("enrollment failed: {e}")))?;
+            .map_err(|e| format!("enrollment failed: {e}"))?;
     let config = CloudConfig {
         url,
         device_id: enrollment.device.id,
         token: enrollment.token,
     };
-    client::save_config(&data_dir, &config).map_err(|e| (1, e))?;
-    if let Err(e) = db
-        .reset_cloud_cache()
-        .map_err(|e| e.to_string())
-        .and_then(|()| sync_locked_cloud(&db, &config))
-    {
-        return Ok(Enrollment::Pending(format!(
-            "enrolled; initial sync is pending: {e}"
-        )));
+    // A different account may keep the same URL and device ID.
+    db.reset_cloud_cache().map_err(|e| e.to_string())?;
+    client::save_config(dir, &config)?;
+    Ok((config, enrollment.device.name))
+}
+
+pub(crate) fn finish_initial_sync(db: &HistoryDb, config: &CloudConfig, name: &str) -> Enrollment {
+    match sync_locked_cloud(db, config) {
+        Ok(()) => Enrollment::Synced(format!("Enrolled {name} and completed initial sync.")),
+        Err(e) => Enrollment::Pending(format!("enrolled; initial sync is pending: {e}")),
     }
-    Ok(Enrollment::Synced(format!(
-        "Enrolled {} and completed initial sync.",
-        enrollment.device.name
-    )))
 }
 
 pub fn disconnect() -> Result<(), String> {
     let db = HistoryDb::open(&tokenwhor_store::history_db_path()).map_err(|e| e.to_string())?;
     let data_dir = tokenwhor_store::data_dir();
     let _guard = client::lock_config(&data_dir)?;
-    client::remove_config(&data_dir)?;
-    db.reset_cloud_cache().map_err(|e| e.to_string())
+    disconnect_locked(&data_dir, &db)
+}
+
+pub(crate) fn disconnect_locked(dir: &Path, db: &HistoryDb) -> Result<(), String> {
+    db.reset_cloud_cache().map_err(|e| e.to_string())?;
+    client::remove_config(dir)
 }
 
 #[cfg(test)]
@@ -194,6 +226,58 @@ mod tests {
             }
         });
         (format!("http://{address}"), handle)
+    }
+
+    #[test]
+    fn a_published_token_rotation_has_already_cleared_the_previous_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = HistoryDb::open(&dir.path().join("history.sqlite")).unwrap();
+        let device = DeviceInfo {
+            id: "same-device-id".into(),
+            name: "Local fixture".into(),
+            last_sync_at: None,
+            revoked: false,
+        };
+        let response = tokenwhor_sync::protocol::Enrollment {
+            protocol_version: PROTOCOL_VERSION,
+            device: device.clone(),
+            token: "new-test-token".into(),
+        };
+        let (url, server) = mock_response(serde_json::to_vec(&response).unwrap(), "200 OK");
+        let original = CloudConfig {
+            url: url.clone(),
+            device_id: device.id.clone(),
+            token: "old-test-token".into(),
+        };
+        let _guard = client::lock_config(dir.path()).unwrap();
+        client::save_config(dir.path(), &original).unwrap();
+        db.bind_cloud(&url, &original.device_id).unwrap();
+        db.apply_pull(&PullResponse {
+            protocol_version: PROTOCOL_VERSION,
+            cursor: 5,
+            has_more: false,
+            devices: vec![DeviceInfo {
+                id: "old-remote".into(),
+                ..device
+            }],
+            changes: vec![],
+        })
+        .unwrap();
+        assert!(db.finish_cloud_sync().unwrap());
+
+        let (saved, _) =
+            enroll_locked(dir.path(), &db, url, "Local fixture", "owner-test-token").unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            client::load_config(dir.path()).unwrap(),
+            Some(saved.clone())
+        );
+        assert_ne!(saved.token, original.token);
+        assert_eq!(saved.device_id, original.device_id);
+        assert_eq!(saved.url, original.url);
+        assert_eq!(db.pull_cursor().unwrap(), 0);
+        assert_eq!(db.last_cloud_sync().unwrap(), None);
+        assert!(db.cached_devices().unwrap().is_empty());
     }
 
     #[test]

@@ -352,6 +352,13 @@ impl Usage {
     ) {
         self.restart(Some(prefs), cx);
     }
+
+    pub fn reset_remote_device(&mut self) {
+        if !matches!(self.options.device.as_str(), "all" | "this") {
+            self.options.device = "all".into();
+        }
+    }
+
     pub fn restart(
         &mut self,
         prefs: Option<&tokenwhor_app::onboarding::Preferences>,
@@ -397,5 +404,23 @@ impl Usage {
                 cx.notify();
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_resets_the_remote_selector_and_keeps_local_selection() {
+        let mut usage = Usage::new(StatsOptions {
+            device: "remote-device".into(),
+            ..StatsOptions::default()
+        });
+        usage.reset_remote_device();
+        assert_eq!(usage.options.device, "all");
+        usage.options.device = "this".into();
+        usage.reset_remote_device();
+        assert_eq!(usage.options.device, "this");
     }
 }
