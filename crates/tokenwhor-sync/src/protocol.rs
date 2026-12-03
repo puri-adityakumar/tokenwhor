@@ -6,6 +6,15 @@ use tokenwhor_core::types::{
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BATCH_SIZE: usize = 200;
+pub const ENROLLMENT_ATTEMPT_HEADER: &str = "x-tokenwhor-enrollment-attempt";
+pub const ENROLLMENT_FLOOR_HEADER: &str = "x-tokenwhor-enrollment-floor";
+
+pub fn parse_enrollment_attempt(value: &str) -> Option<i64> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().filter(|attempt| *attempt > 0)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

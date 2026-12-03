@@ -20,9 +20,9 @@ use std::{
 };
 use tokenwhor_core::types::TokenBreakdown;
 use tokenwhor_sync::protocol::{
-    ChangeAck, DeviceInfo, DevicesResponse, EnrollRequest, Enrollment, PROTOCOL_VERSION,
-    PullResponse, PushRequest, PushResponse, RemoteChange, RenameRequest, SyncChange,
-    UsageSnapshot,
+    ChangeAck, DeviceInfo, DevicesResponse, ENROLLMENT_ATTEMPT_HEADER, ENROLLMENT_FLOOR_HEADER,
+    EnrollRequest, Enrollment, PROTOCOL_VERSION, PullResponse, PushRequest, PushResponse,
+    RemoteChange, RenameRequest, SyncChange, UsageSnapshot, parse_enrollment_attempt,
 };
 use tokenwhor_sync::snapshot::{valid_snapshot, valid_snapshot_key};
 use tokio::sync::{Mutex, Notify};
@@ -206,7 +206,7 @@ impl AppState {
                 .await
                 .map_err(|_| "could not read server schema version")?
                 .get(0);
-            if version > 1 {
+            if version > 2 {
                 return Err("server schema is newer than this binary".into());
             }
             for statement in [
@@ -220,9 +220,18 @@ impl AppState {
                     .await
                     .map_err(|_| "could not initialize server schema".to_string())?;
             }
+            if version < 2 {
+                tx.batch_execute(
+                    "ALTER TABLE devices ADD COLUMN enrollment_attempt bigint NOT NULL DEFAULT 0
+                         CHECK (enrollment_attempt >= 0);
+                     INSERT INTO server_migrations(version) VALUES(2)",
+                )
+                .await
+                .map_err(|_| "could not migrate enrollment ordering")?;
+            }
             for statement in [
                 "SELECT id,cursor FROM account_state LIMIT 0",
-                "SELECT id,name,token_hash,revoked,last_sync_at FROM devices LIMIT 0",
+                "SELECT id,name,token_hash,revoked,last_sync_at,enrollment_attempt FROM devices LIMIT 0",
                 "SELECT device_id,key,revision,snapshot FROM session_state LIMIT 0",
                 "SELECT cursor,device_id,key,revision,snapshot FROM change_log LIMIT 0",
             ] {
@@ -359,9 +368,24 @@ async fn enroll(
     State(s): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<EnrollRequest>,
-) -> ApiResult<Json<Enrollment>> {
+) -> ApiResult<Response> {
     owner(&headers, &s).await?;
     if req.protocol_version != PROTOCOL_VERSION || !valid_name(&req.name) {
+        return Err(bad());
+    }
+    let attempts = headers.get_all(ENROLLMENT_ATTEMPT_HEADER);
+    let mut attempts = attempts.iter();
+    let attempt = attempts
+        .next()
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(parse_enrollment_attempt)
+                .ok_or_else(bad)
+        })
+        .transpose()?;
+    if attempts.next().is_some() || (attempt.is_some() && req.installation_id.is_none()) {
         return Err(bad());
     }
     let id = if let Some(id) = req.installation_id {
@@ -376,12 +400,31 @@ async fn enroll(
     let mut client = s.pool.lock().await;
     let tx = client.transaction().await.map_err(|_| internal())?;
     lock_account(&tx).await?;
-    let row = tx.query_one(
-        "INSERT INTO devices(id,name,token_hash) VALUES($1,$2,$3) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,token_hash=EXCLUDED.token_hash,revoked=false RETURNING last_sync_at",
-        &[&id, &req.name, &hash(token.as_bytes())],
-    )
-    .await
-    .map_err(|_| internal())?;
+    let row = tx
+        .query_opt(
+            "INSERT INTO devices(id,name,token_hash,enrollment_attempt)
+             VALUES($1,$2,$3,COALESCE($4::bigint,0))
+             ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,token_hash=EXCLUDED.token_hash,
+                 revoked=false,enrollment_attempt=COALESCE($4,devices.enrollment_attempt)
+             WHERE $4 IS NULL OR devices.enrollment_attempt < $4
+             RETURNING last_sync_at",
+            &[&id, &req.name, &hash(token.as_bytes()), &attempt],
+        )
+        .await
+        .map_err(|_| internal())?;
+    let Some(row) = row else {
+        let floor: i64 = tx
+            .query_one("SELECT enrollment_attempt FROM devices WHERE id=$1", &[&id])
+            .await
+            .map_err(|_| internal())?
+            .get(0);
+        return Ok((
+            StatusCode::CONFLICT,
+            [(ENROLLMENT_FLOOR_HEADER, HeaderValue::from(floor))],
+            Json(json!({"error":"stale enrollment attempt"})),
+        )
+            .into_response());
+    };
     bump_cursor(&tx).await?;
     tx.commit().await.map_err(|_| internal())?;
     Ok(Json(Enrollment {
@@ -393,7 +436,8 @@ async fn enroll(
             revoked: false,
         },
         token,
-    }))
+    })
+    .into_response())
 }
 
 async fn push(

@@ -81,10 +81,23 @@ public updates. Tombstones remove a snapshot from active totals, not from the
 change log; source-log disappearance alone does not remove retained history.
 
 Owner-authorized re-enrollment supplies the stable local installation ID and
-rotates that device's credential rather than creating a duplicate. Do not clone
-that local identity onto two active machines. A deleted/restored local database
-and cloud purge/retention need a deliberate recovery policy; no account signup,
-token recovery UI or automatic device-key recovery is provided.
+rotates that device's credential. Clients can send a positive signed 64-bit
+attempt number in `X-Tokenwhor-Enrollment-Attempt` with the installation ID.
+PostgreSQL records the highest accepted number atomically with credential
+rotation. Older and duplicate attempts return HTTP 409 and
+`X-Tokenwhor-Enrollment-Floor` with the last accepted number. An updated client
+persists numbers in SQLite and retries one such conflict above the server's
+floor, including after a restore that kept the installation ID.
+
+Deploy the updated server before updated clients and retire any old server
+instances before sending ordered requests. Startup applies server schema
+migration 2 automatically. Old server binaries reject that schema version, and
+instances that were already running ignore the request header. Preserve both
+enrollment headers through any proxy. The v1 JSON format stays the same. Older
+clients can still enroll without the header, but their requests rotate by arrival
+order and leave the stored attempt number in place. Avoid mixing client versions
+for the same installation while enrollment requests are outstanding. Keep each
+local installation identity on one active machine.
 
 Postgres tests are explicitly ignored in the default suite. With a disposable
 database and the test-only URL configured, run:

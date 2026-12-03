@@ -2,8 +2,8 @@
 use std::path::Path;
 
 use crate::{commands::device_name, load::load_all};
-use tokenwhor_app::sync::REQUEST_TIMEOUT;
 pub use tokenwhor_app::sync::sync_cloud;
+use tokenwhor_app::sync::{REQUEST_TIMEOUT, enroll_cloud};
 use tokenwhor_store::{HistoryDb, data_dir, history_db_path};
 use tokenwhor_sync::client::{self, CloudConfig, HttpClient};
 
@@ -107,52 +107,16 @@ pub fn enroll_device(url: String, name: &str, owner_token: &str) -> i32 {
         eprintln!("tokenwhor: enrollment stopped; local history was not retained: {e}");
         return 1;
     }
-    let installation_id = match db.device_id() {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!("tokenwhor: could not read installation identity: {e}");
-            return 1;
-        }
-    };
     let dir = data_dir();
-    let guard = match client::lock_config(&dir) {
-        Ok(guard) => guard,
-        Err(error) => {
-            eprintln!("tokenwhor: {error}");
-            return 1;
-        }
-    };
-    let enrollment = match client::enroll_installation(
-        &url,
-        owner_token,
-        name,
-        Some(&installation_id),
-        REQUEST_TIMEOUT,
-    ) {
-        Ok(v) => v,
+    let (cloud, device) = match enroll_cloud(&db, &dir, &url, name, owner_token, || false) {
+        Ok(enrollment) => enrollment,
         Err(e) => {
-            eprintln!("tokenwhor: enrollment failed: {e}");
+            eprintln!("tokenwhor: {e}");
             return 1;
         }
     };
-    let config = CloudConfig {
-        url,
-        device_id: enrollment.device.id.clone(),
-        token: enrollment.token,
-    };
-    let cloud = match db.enroll_cloud(&dir, config) {
-        Ok(cloud) => cloud,
-        Err(e) => {
-            eprintln!("tokenwhor: device enrolled but local enrollment could not be saved: {e}");
-            return 1;
-        }
-    };
-    drop(guard);
     match sync_cloud(&cloud) {
-        Ok(()) => println!(
-            "Enrolled {} and completed initial sync.",
-            enrollment.device.name
-        ),
+        Ok(()) => println!("Enrolled {} and completed initial sync.", device.name),
         Err(e) => {
             eprintln!("tokenwhor: enrolled; initial sync is pending: {e}");
             return 1;

@@ -1,9 +1,12 @@
 //! Bounded cloud refresh for interactive viewers and explicit sync commands.
-use std::time::{Duration, Instant};
-use tokenwhor_store::BoundCloud;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+use tokenwhor_store::{BoundCloud, HistoryDb};
 use tokenwhor_sync::{
-    client::{self, HttpClient},
-    protocol::{PROTOCOL_VERSION, PushRequest},
+    client::{self, CloudConfig, EnrollmentAttempt, HttpClient},
+    protocol::{DeviceInfo, PROTOCOL_VERSION, PushRequest},
 };
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
@@ -11,6 +14,68 @@ pub const SYNC_BUSY: &str = "Another sync or enrollment is in progress.";
 const STARTUP_BUDGET: Duration = Duration::from_secs(8);
 const MAX_PUSH_BATCHES: usize = 4;
 const MAX_PULL_PAGES: usize = 4;
+
+/// The enrollment worker holds the installation lock through allocation,
+/// HTTP, conflict recovery and credential publication. Cancellation is
+/// checked before each request and again before publishing credentials.
+pub fn enroll_cloud<'db>(
+    db: &'db HistoryDb,
+    data_dir: &Path,
+    url: &str,
+    name: &str,
+    owner_token: &str,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(BoundCloud<'db>, DeviceInfo), String> {
+    let check_cancelled = || {
+        if is_cancelled() {
+            Err("enrollment cancelled")
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
+    let _guard = client::lock_config(data_dir)?;
+    check_cancelled()?;
+    let id = db
+        .device_id()
+        .map_err(|error| format!("could not read installation identity: {error}"))?;
+    let mut conflict_floor = None;
+    let enrollment = loop {
+        let attempt = db
+            .reserve_enrollment_attempt(conflict_floor.unwrap_or(0))
+            .map_err(|error| error.to_string())?;
+        check_cancelled()?;
+        let result = client::enroll_installation_ordered(
+            url,
+            owner_token,
+            name,
+            &id,
+            attempt,
+            REQUEST_TIMEOUT,
+        );
+        check_cancelled()?;
+        match result.map_err(|error| format!("enrollment failed: {error}"))? {
+            EnrollmentAttempt::Enrolled(enrollment) => break enrollment,
+            EnrollmentAttempt::Stale { floor } if conflict_floor.is_none() => {
+                conflict_floor = Some(floor);
+            }
+            EnrollmentAttempt::Stale { .. } => {
+                return Err(
+                    "enrollment failed: the server rejected the replacement attempt".into(),
+                );
+            }
+        }
+    };
+    let config = CloudConfig {
+        url: url.into(),
+        device_id: enrollment.device.id.clone(),
+        token: enrollment.token,
+    };
+    let cloud = db.enroll_cloud(data_dir, config).map_err(|error| {
+        format!("device enrolled but local enrollment could not be saved: {error}")
+    })?;
+    Ok((cloud, enrollment.device))
+}
 
 /// Shared bounded push/pull operation used by enrollment, explicit sync and
 /// viewer startup. Pending local changes remain queued after network errors.
@@ -80,16 +145,134 @@ pub fn sync_cloud(cloud: &BoundCloud<'_>) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::{
-        io::{Read, Write},
-        net::TcpListener,
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         thread,
     };
     use tokenwhor_core::types::{CostSource, HarnessId, TokenBreakdown};
-    use tokenwhor_store::HistoryDb;
-    use tokenwhor_sync::client::CloudConfig;
     use tokenwhor_sync::protocol::{
-        DeviceInfo, PullResponse, RemoteChange, SyncChange, UsageSnapshot,
+        ENROLLMENT_ATTEMPT_HEADER, ENROLLMENT_FLOOR_HEADER, Enrollment, PullResponse, RemoteChange,
+        SyncChange, UsageSnapshot,
     };
+
+    fn enrollment_fixture() -> (TcpListener, String, PathBuf) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "tokenwhor-mock-enrollment-{}-{}",
+            std::process::id(),
+            address.port()
+        ));
+        (listener, format!("http://{address}"), dir)
+    }
+
+    fn read_enrollment(listener: &TcpListener, dir: &Path, attempt: i64) -> TcpStream {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/enroll "));
+        let mut received = None;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case(ENROLLMENT_ATTEMPT_HEADER) {
+                received = Some(value.trim().parse::<i64>().unwrap());
+            }
+        }
+        assert_eq!(received, Some(attempt));
+        assert!(client::try_lock_config(dir).unwrap().is_none());
+        stream
+    }
+
+    fn write_enrollment_conflict(mut stream: TcpStream, floor: i64) {
+        write!(
+            stream,
+            "HTTP/1.1 409 Conflict\r\n{ENROLLMENT_FLOOR_HEADER}: {floor}\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restored_enrollment_counter_retries_above_floor_and_survives_disable() {
+        let (listener, url, dir) = enrollment_fixture();
+        let db_path = dir.join("history.sqlite");
+        let db = HistoryDb::open(&db_path).unwrap();
+        let id = db.device_id().unwrap();
+        let server_dir = dir.clone();
+        let server = thread::spawn(move || {
+            write_enrollment_conflict(read_enrollment(&listener, &server_dir, 1), 40);
+            let mut stream = read_enrollment(&listener, &server_dir, 41);
+            let body = serde_json::to_string(&Enrollment {
+                protocol_version: PROTOCOL_VERSION,
+                device: DeviceInfo {
+                    id,
+                    name: "fixture".into(),
+                    last_sync_at: None,
+                    revoked: false,
+                },
+                token: "replacement-token".into(),
+            })
+            .unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        enroll_cloud(&db, &dir, &url, "fixture", "synthetic-owner", || false).unwrap();
+        server.join().unwrap();
+        let saved = client::load_config(&dir).unwrap().unwrap();
+        assert_eq!(saved.token, "replacement-token");
+        db.disable_cloud(&dir).unwrap();
+        drop(db);
+        let reopened = HistoryDb::open(&db_path).unwrap();
+        assert_eq!(reopened.device_id().unwrap(), saved.device_id);
+        assert_eq!(reopened.reserve_enrollment_attempt(0).unwrap(), 42);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_enrollment_does_not_retry_a_conflict() {
+        let (listener, url, dir) = enrollment_fixture();
+        let db = HistoryDb::open(&dir.join("history.sqlite")).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let server_cancelled = cancelled.clone();
+        let server_dir = dir.clone();
+        let server = thread::spawn(move || {
+            let stream = read_enrollment(&listener, &server_dir, 1);
+            server_cancelled.store(true, Ordering::Release);
+            write_enrollment_conflict(stream, 40);
+            listener
+        });
+        let result = enroll_cloud(&db, &dir, &url, "fixture", "synthetic-owner", || {
+            cancelled.load(Ordering::Acquire)
+        });
+        assert_eq!(result.err().as_deref(), Some("enrollment cancelled"));
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(client::load_config(&dir).unwrap().is_none());
+        assert!(client::try_lock_config(&dir).unwrap().is_some());
+        assert_eq!(db.reserve_enrollment_attempt(0).unwrap(), 2);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn run_mock_sync(db: &HistoryDb, config: CloudConfig) -> Result<(), String> {
         let root = std::env::temp_dir().join(format!(

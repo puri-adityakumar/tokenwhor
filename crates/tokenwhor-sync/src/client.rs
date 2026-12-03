@@ -377,6 +377,78 @@ pub fn enroll_installation(
     installation_id: Option<&str>,
     timeout: Duration,
 ) -> Result<Enrollment, String> {
+    decode_enrollment(send_enrollment(
+        url,
+        owner_token,
+        name,
+        installation_id,
+        None,
+        timeout,
+    )?)
+}
+
+pub enum EnrollmentAttempt {
+    Enrolled(Enrollment),
+    Stale { floor: i64 },
+}
+
+/// Send one numbered enrollment. The caller owns attempt allocation and retries.
+pub fn enroll_installation_ordered(
+    url: &str,
+    owner_token: &str,
+    name: &str,
+    installation_id: &str,
+    attempt: i64,
+    timeout: Duration,
+) -> Result<EnrollmentAttempt, String> {
+    let response = send_enrollment(
+        url,
+        owner_token,
+        name,
+        Some(installation_id),
+        Some(attempt),
+        timeout,
+    )?;
+    if response.status() == reqwest::StatusCode::CONFLICT
+        && let Some(value) = response.headers().get(ENROLLMENT_FLOOR_HEADER)
+    {
+        let floor = value
+            .to_str()
+            .ok()
+            .and_then(parse_enrollment_attempt)
+            .filter(|floor| *floor >= attempt)
+            .ok_or("invalid enrollment conflict floor")?;
+        return Ok(EnrollmentAttempt::Stale { floor });
+    }
+    decode_enrollment(response).map(EnrollmentAttempt::Enrolled)
+}
+
+fn decode_enrollment(response: Response) -> Result<Enrollment, String> {
+    let enrollment = decode(response)?;
+    validate_enrollment(&enrollment)?;
+    Ok(enrollment)
+}
+
+fn validate_enrollment(enrollment: &Enrollment) -> Result<(), String> {
+    if enrollment.protocol_version != PROTOCOL_VERSION
+        || enrollment.device.revoked
+        || enrollment.device.id.trim().is_empty()
+        || enrollment.token.is_empty()
+        || !enrollment.token.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err("invalid cloud enrollment response".into());
+    }
+    Ok(())
+}
+
+fn send_enrollment(
+    url: &str,
+    owner_token: &str,
+    name: &str,
+    installation_id: Option<&str>,
+    attempt: Option<i64>,
+    timeout: Duration,
+) -> Result<Response, String> {
     if owner_token.is_empty() {
         return Err("owner token is required".into());
     }
@@ -386,7 +458,7 @@ pub fn enroll_installation(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "failed to initialize HTTP client".to_string())?;
-    let response = client
+    let mut request = client
         .post(format!(
             "{}{}/v1/enroll",
             u.origin().ascii_serialization(),
@@ -397,10 +469,13 @@ pub fn enroll_installation(
             protocol_version: PROTOCOL_VERSION,
             name: name.into(),
             installation_id: installation_id.map(str::to_owned),
-        })
+        });
+    if let Some(attempt) = attempt {
+        request = request.header(ENROLLMENT_ATTEMPT_HEADER, attempt);
+    }
+    request
         .send()
-        .map_err(|_| "enrollment request failed or timed out".to_string())?;
-    decode(response)
+        .map_err(|_| "enrollment request failed or timed out".to_string())
 }
 pub fn rename_device(
     url: &str,
