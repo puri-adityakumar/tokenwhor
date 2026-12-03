@@ -1,8 +1,8 @@
 //! Bounded cloud refresh for interactive viewers and explicit sync commands.
 use std::time::{Duration, Instant};
-use tokenwhor_store::HistoryDb;
+use tokenwhor_store::BoundCloud;
 use tokenwhor_sync::{
-    client::{CloudConfig, HttpClient},
+    client::HttpClient,
     protocol::{PROTOCOL_VERSION, PushRequest},
 };
 
@@ -13,16 +13,14 @@ const MAX_PULL_PAGES: usize = 4;
 
 /// Shared bounded push/pull operation used by enrollment, explicit sync and
 /// viewer startup. Pending local changes remain queued after network errors.
-pub fn sync_cloud(db: &HistoryDb, config: &CloudConfig) -> Result<(), String> {
+pub fn sync_cloud(cloud: &BoundCloud<'_>) -> Result<(), String> {
     let deadline = Instant::now() + STARTUP_BUDGET;
-    db.bind_cloud(&config.url, &config.device_id)
-        .map_err(|e| e.to_string())?;
-    db.stage_sync().map_err(|e| e.to_string())?;
+    cloud.stage_sync().map_err(|e| e.to_string())?;
     for _ in 0..MAX_PUSH_BATCHES {
         if Instant::now() >= deadline {
             break;
         }
-        let mut changes = db.pending_changes(200).map_err(|e| e.to_string())?;
+        let mut changes = cloud.pending_changes(200).map_err(|e| e.to_string())?;
         if changes.is_empty() {
             break;
         }
@@ -40,14 +38,15 @@ pub fn sync_cloud(db: &HistoryDb, config: &CloudConfig) -> Result<(), String> {
             changes.truncate(changes.len() / 2);
         }
         let client = HttpClient::new(
-            config,
+            cloud.config(),
             REQUEST_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
         )?;
         let response = client.push(&PushRequest {
             protocol_version: PROTOCOL_VERSION,
             changes,
         })?;
-        db.acknowledge(&response.acknowledged)
+        cloud
+            .acknowledge(&response.acknowledged)
             .map_err(|e| e.to_string())?;
     }
     let mut pull_finished = false;
@@ -56,18 +55,18 @@ pub fn sync_cloud(db: &HistoryDb, config: &CloudConfig) -> Result<(), String> {
             break;
         }
         let client = HttpClient::new(
-            config,
+            cloud.config(),
             REQUEST_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
         )?;
-        let response = client.pull(db.pull_cursor().map_err(|e| e.to_string())?)?;
+        let response = client.pull(cloud.pull_cursor().map_err(|e| e.to_string())?)?;
         let more = response.has_more;
-        db.apply_pull(&response).map_err(|e| e.to_string())?;
+        cloud.apply_pull(&response).map_err(|e| e.to_string())?;
         if !more {
             pull_finished = true;
             break;
         }
     }
-    if !pull_finished || !db.finish_cloud_sync().map_err(|e| e.to_string())? {
+    if !pull_finished || !cloud.finish_sync().map_err(|e| e.to_string())? {
         return Err("sync partially completed; remaining changes will continue on next use".into());
     }
     Ok(())
@@ -82,9 +81,23 @@ mod tests {
         thread,
     };
     use tokenwhor_core::types::{CostSource, HarnessId, TokenBreakdown};
+    use tokenwhor_store::HistoryDb;
+    use tokenwhor_sync::client::CloudConfig;
     use tokenwhor_sync::protocol::{
         DeviceInfo, PullResponse, RemoteChange, SyncChange, UsageSnapshot,
     };
+
+    fn run_mock_sync(db: &HistoryDb, config: CloudConfig) -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!(
+            "tokenwhor-mock-sync-{}-{}",
+            std::process::id(),
+            config.url.rsplit(':').next().unwrap()
+        ));
+        let cloud = db.enroll_cloud(&root, config).unwrap();
+        let result = sync_cloud(&cloud);
+        std::fs::remove_dir_all(root).unwrap();
+        result
+    }
 
     fn mock_response(body: Vec<u8>, status: &str) -> (String, thread::JoinHandle<()>) {
         let status = status.to_string();
@@ -157,7 +170,7 @@ mod tests {
             device_id: "local-cloud-id".into(),
             token: "test-only-token".into(),
         };
-        sync_cloud(&db, &config).unwrap();
+        run_mock_sync(&db, config).unwrap();
         server.join().unwrap();
         assert_eq!(db.pull_cursor().unwrap(), 1);
         assert_eq!(db.remote_sessions().unwrap().len(), 1);
@@ -174,7 +187,7 @@ mod tests {
             device_id: "local-cloud-id".into(),
             token: "test-only-token".into(),
         };
-        assert!(sync_cloud(&db, &config).is_err());
+        assert!(run_mock_sync(&db, config).is_err());
         server.join().unwrap();
         assert_eq!(db.pull_cursor().unwrap(), 0);
         assert!(db.remote_sessions().unwrap().is_empty());
@@ -200,7 +213,7 @@ mod tests {
             device_id: "self".into(),
             token: "synthetic-token".into(),
         };
-        assert!(sync_cloud(&db, &config).is_err());
+        assert!(run_mock_sync(&db, config).is_err());
         server.join().unwrap();
         assert_eq!(db.pending_changes(200).unwrap(), pending);
     }

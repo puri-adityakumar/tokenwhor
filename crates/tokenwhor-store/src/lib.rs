@@ -34,7 +34,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use indexmap::IndexMap;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 use tokenwhor_core::history_merge::{
     HistoryChanges, StoredState, apply_changes, empty_state, merge_harness,
 };
@@ -43,7 +44,10 @@ use tokenwhor_core::summary::DeviceSummary;
 use tokenwhor_core::types::{
     CoverageStatus, HarnessId, HarnessResult, QuotaSnapshot, SessionUsage,
 };
-use tokenwhor_sync::protocol::{ChangeAck, DeviceInfo, PullResponse, SyncChange, UsageSnapshot};
+use tokenwhor_sync::{
+    client::{self, CloudConfig},
+    protocol::{ChangeAck, DeviceInfo, PullResponse, SyncChange, UsageSnapshot},
+};
 
 /// Everything that can go wrong in the store. Display messages double as the
 /// CLI's user-facing text (TS prints them after `tokenwhor:`).
@@ -60,6 +64,8 @@ pub enum StoreError {
     /// `nothing to import at <path>` (TS import.ts:46).
     MissingSource(PathBuf),
     InvalidSyncResponse(String),
+    CloudConfig(String),
+    CloudBindingChanged,
 }
 
 impl std::fmt::Display for StoreError {
@@ -79,6 +85,8 @@ impl std::fmt::Display for StoreError {
             StoreError::InvalidSyncResponse(message) => {
                 write!(f, "Invalid sync response: {message}")
             }
+            StoreError::CloudConfig(message) => f.write_str(message),
+            StoreError::CloudBindingChanged => f.write_str("cloud enrollment changed during sync"),
         }
     }
 }
@@ -220,6 +228,88 @@ pub struct StoredSummary {
     pub summary: DeviceSummary,
 }
 
+/// One enrollment of a configuration. Each operation checks this binding
+/// within its SQLite transaction, leaving the database unlocked during HTTP.
+pub struct BoundCloud<'db> {
+    db: &'db HistoryDb,
+    data_dir: PathBuf,
+    config: CloudConfig,
+    generation: i64,
+}
+
+pub struct CloudCache {
+    pub devices: Vec<DeviceInfo>,
+    pub remote_sessions: Vec<(String, UsageSnapshot)>,
+    pub last_sync_at: Option<i64>,
+    pub pending_changes: i64,
+}
+
+impl BoundCloud<'_> {
+    pub fn config(&self) -> &CloudConfig {
+        &self.config
+    }
+
+    fn check_current(&self, tx: &Transaction<'_>) -> Result<()> {
+        if sync_store::cloud_generation(tx)? != self.generation {
+            return Err(StoreError::CloudBindingChanged);
+        }
+        // The config rename and SQLite commit are separate durable writes.
+        // Reject an old handle even if a config rename survived a DB rollback.
+        let current = client::load_config(&self.data_dir).map_err(StoreError::CloudConfig)?;
+        if !current.is_some_and(|config| {
+            config.url.trim_end_matches('/') == self.config.url.trim_end_matches('/')
+                && config.device_id == self.config.device_id
+                && config.token == self.config.token
+        }) {
+            return Err(StoreError::CloudBindingChanged);
+        }
+        Ok(())
+    }
+
+    fn with_current<T>(&self, run: impl FnOnce(&HistoryDb) -> Result<T>) -> Result<T> {
+        let tx = self.db.cloud_transaction()?;
+        self.check_current(&tx)?;
+        let value = run(self.db)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub fn stage_sync(&self) -> Result<()> {
+        self.with_current(|db| sync_store::stage_sync_in_transaction(&db.conn))
+    }
+
+    pub fn pending_changes(&self, limit: usize) -> Result<Vec<SyncChange>> {
+        self.with_current(|db| db.pending_changes(limit))
+    }
+
+    pub fn acknowledge(&self, acknowledgements: &[ChangeAck]) -> Result<()> {
+        sync_store::acknowledge(&self.db.conn, acknowledgements, Some(self))
+    }
+
+    pub fn pull_cursor(&self) -> Result<i64> {
+        self.with_current(HistoryDb::pull_cursor)
+    }
+
+    pub fn apply_pull(&self, response: &PullResponse) -> Result<()> {
+        sync_store::apply_pull(&self.db.conn, response, Some(self))
+    }
+
+    pub fn finish_sync(&self) -> Result<bool> {
+        self.with_current(HistoryDb::finish_cloud_sync)
+    }
+
+    pub fn cache(&self) -> Result<CloudCache> {
+        self.with_current(|db| {
+            Ok(CloudCache {
+                devices: db.cached_devices()?,
+                remote_sessions: db.remote_sessions()?,
+                last_sync_at: db.last_cloud_sync()?,
+                pending_changes: db.pending_change_count()?,
+            })
+        })
+    }
+}
+
 impl HistoryDb {
     /// Open (creating if needed) and migrate the history database. The parent
     /// directory is created `0700` and the database file restricted to `0600`
@@ -255,10 +345,64 @@ impl HistoryDb {
         )?)
     }
 
-    /// Rebind cached history/outbox when the configured server origin changes.
-    /// Credentials are never stored here, only the non-secret association.
+    fn cloud_transaction(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?)
+    }
+
+    /// Read the config while holding the same transaction lock used by enrollment.
+    pub fn configured_cloud(&self, data_dir: &Path) -> Result<Option<BoundCloud<'_>>> {
+        let tx = self.cloud_transaction()?;
+        client::load_config(data_dir)
+            .map_err(StoreError::CloudConfig)?
+            .map(|config| self.attach_cloud(tx, data_dir, config, false))
+            .transpose()
+    }
+
+    /// Publish a replacement enrollment and invalidate any running refreshes.
+    pub fn enroll_cloud(&self, data_dir: &Path, config: CloudConfig) -> Result<BoundCloud<'_>> {
+        self.attach_cloud(self.cloud_transaction()?, data_dir, config, true)
+    }
+
+    fn attach_cloud(
+        &self,
+        tx: Transaction<'_>,
+        data_dir: &Path,
+        config: CloudConfig,
+        replace: bool,
+    ) -> Result<BoundCloud<'_>> {
+        let hash: String = Sha256::digest(config.token.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        sync_store::bind_cloud(&tx, &config.url, &config.device_id, Some(&hash), replace)?;
+        let generation = sync_store::cloud_generation(&tx)?;
+        if replace {
+            client::save_config(data_dir, &config).map_err(StoreError::CloudConfig)?;
+        }
+        tx.commit()?;
+        Ok(BoundCloud {
+            db: self,
+            data_dir: data_dir.to_path_buf(),
+            config,
+            generation,
+        })
+    }
+
+    pub fn disable_cloud(&self, data_dir: &Path) -> Result<()> {
+        let tx = self.cloud_transaction()?;
+        sync_store::clear_cloud_cache(&tx)?;
+        client::remove_config(data_dir).map_err(StoreError::CloudConfig)?;
+        Ok(tx.commit()?)
+    }
+
+    /// Rebind the cache/outbox for callers managing their own configuration.
     pub fn bind_cloud(&self, url: &str, device_id: &str) -> Result<()> {
-        sync_store::bind_cloud(&self.conn, url, device_id)
+        let tx = self.cloud_transaction()?;
+        sync_store::bind_cloud(&tx, url, device_id, None, false)?;
+        Ok(tx.commit()?)
     }
 
     pub fn last_cloud_sync(&self) -> Result<Option<i64>> {
@@ -304,7 +448,7 @@ impl HistoryDb {
     /// Remove acknowledged changes only when the queued revision still
     /// matches, so a newer edit cannot be lost to a late acknowledgement.
     pub fn acknowledge(&self, acknowledgements: &[ChangeAck]) -> Result<()> {
-        sync_store::acknowledge(&self.conn, acknowledgements)
+        sync_store::acknowledge(&self.conn, acknowledgements, None)
     }
 
     pub fn pull_cursor(&self) -> Result<i64> {
@@ -313,7 +457,7 @@ impl HistoryDb {
 
     /// Apply a complete pull page atomically, including cache and roster.
     pub fn apply_pull(&self, response: &PullResponse) -> Result<()> {
-        sync_store::apply_pull(&self.conn, response)
+        sync_store::apply_pull(&self.conn, response, None)
     }
 
     pub fn remote_sessions(&self) -> Result<Vec<(String, UsageSnapshot)>> {
@@ -327,7 +471,9 @@ impl HistoryDb {
     /// Clear downloaded cache, cursor, and cached roster while preserving
     /// local identity and all retained local history/outbox state.
     pub fn reset_cloud_cache(&self) -> Result<()> {
-        sync_store::reset_cloud_cache(&self.conn)
+        let tx = self.cloud_transaction()?;
+        sync_store::clear_cloud_cache(&tx)?;
+        Ok(tx.commit()?)
     }
 
     /// The merge-on-launch read path: `None` when no history exists yet, so

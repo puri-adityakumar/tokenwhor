@@ -132,15 +132,14 @@ pub fn enroll_device(url: String, name: &str, owner_token: &str) -> i32 {
         device_id: enrollment.device.id.clone(),
         token: enrollment.token,
     };
-    if let Err(e) = db.reset_cloud_cache() {
-        eprintln!("tokenwhor: enrolled but local sync state could not be reset: {e}");
-        return 1;
-    }
-    if let Err(e) = client::save_config(&data_dir(), &config) {
-        eprintln!("tokenwhor: device enrolled but local config could not be saved: {e}");
-        return 1;
-    }
-    match sync_cloud(&db, &config) {
+    let cloud = match db.enroll_cloud(&data_dir(), config) {
+        Ok(cloud) => cloud,
+        Err(e) => {
+            eprintln!("tokenwhor: device enrolled but local enrollment could not be saved: {e}");
+            return 1;
+        }
+    };
+    match sync_cloud(&cloud) {
         Ok(()) => println!(
             "Enrolled {} and completed initial sync.",
             enrollment.device.name
@@ -154,8 +153,9 @@ pub fn enroll_device(url: String, name: &str, owner_token: &str) -> i32 {
 }
 
 fn status() -> i32 {
-    match client::load_config(&data_dir()) {
-        Ok(Some(config)) => {
+    let data = data_dir();
+    match client::load_config(&data) {
+        Ok(Some(_)) => {
             let db = match HistoryDb::open(&history_db_path()) {
                 Ok(db) => db,
                 Err(e) => {
@@ -163,29 +163,39 @@ fn status() -> i32 {
                     return 1;
                 }
             };
-            let (pending, last_sync) = match db
-                .pending_change_count()
-                .and_then(|pending| db.last_cloud_sync().map(|last_sync| (pending, last_sync)))
-            {
-                Ok(status) => status,
+            let cloud = match db.configured_cloud(&data) {
+                Ok(Some(cloud)) => cloud,
+                Ok(None) => {
+                    println!("Cloud: disabled");
+                    return 0;
+                }
                 Err(e) => {
                     eprintln!("tokenwhor: could not read sync status: {e}");
                     return 1;
                 }
             };
-            let devices = db.cached_devices().unwrap_or_default();
-            let remote = db.remote_sessions().unwrap_or_default();
+            let cache = match cloud.cache() {
+                Ok(cache) => cache,
+                Err(e) => {
+                    eprintln!("tokenwhor: could not read sync status: {e}");
+                    return 1;
+                }
+            };
+            let config = cloud.config();
+            let pending = cache.pending_changes;
             println!(
                 "Cloud: enabled\nServer: {}\nDevice: {}\nLast sync (epoch ms): {}\nCached devices: {}\nPending changes: {pending}",
                 config.url,
                 config.device_id,
-                last_sync
+                cache
+                    .last_sync_at
                     .map(|t| t.to_string())
                     .unwrap_or_else(|| "never".into()),
-                devices.len()
+                cache.devices.len()
             );
-            for device in devices {
-                let count = remote
+            for device in cache.devices {
+                let count = cache
+                    .remote_sessions
                     .iter()
                     .filter(|(origin, _)| origin == &device.id)
                     .count();
@@ -213,8 +223,7 @@ fn status() -> i32 {
 fn disable() -> i32 {
     let result = (|| -> Result<(), String> {
         let db = HistoryDb::open(&history_db_path()).map_err(|e| e.to_string())?;
-        db.reset_cloud_cache().map_err(|e| e.to_string())?;
-        client::remove_config(&data_dir())
+        db.disable_cloud(&data_dir()).map_err(|e| e.to_string())
     })();
     match result {
         Ok(()) => {
