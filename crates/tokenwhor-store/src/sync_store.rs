@@ -14,7 +14,7 @@ use tokenwhor_sync::protocol::{
 
 use tokenwhor_sync::snapshot::{valid_snapshot, valid_snapshot_key};
 
-use crate::{Result, StoreError};
+use crate::{BoundCloud, Result, StoreError};
 
 pub(super) fn stage_sync(conn: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -125,8 +125,15 @@ pub(super) fn pending_changes(conn: &Connection, limit: usize) -> Result<Vec<Syn
     Ok(changes)
 }
 
-pub(super) fn acknowledge(conn: &Connection, acks: &[ChangeAck]) -> Result<()> {
+pub(super) fn acknowledge(
+    conn: &Connection,
+    acks: &[ChangeAck],
+    binding: Option<&BoundCloud<'_>>,
+) -> Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if let Some(binding) = binding {
+        binding.check_current(&tx)?;
+    }
     {
         let mut delete = tx.prepare("delete from sync_outbox where key = ?1 and revision = ?2")?;
         for ack in acks {
@@ -169,7 +176,11 @@ fn validate_change(remote: &RemoteChange, max_cursor: i64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn apply_pull(conn: &Connection, response: &PullResponse) -> Result<()> {
+pub(super) fn apply_pull(
+    conn: &Connection,
+    response: &PullResponse,
+    binding: Option<&BoundCloud<'_>>,
+) -> Result<()> {
     if response.protocol_version != PROTOCOL_VERSION {
         return Err(StoreError::InvalidSyncResponse(format!(
             "unsupported protocol version {}",
@@ -186,6 +197,14 @@ pub(super) fn apply_pull(conn: &Connection, response: &PullResponse) -> Result<(
         }
         previous = change.cursor;
     }
+    // With protocol v1 only an empty final page can advance over roster-only events.
+    if (response.has_more && response.changes.is_empty())
+        || (!response.changes.is_empty() && previous != response.cursor)
+    {
+        return Err(StoreError::InvalidSyncResponse(
+            "page cursor does not match its changes".into(),
+        ));
+    }
     let mut device_ids = std::collections::HashSet::new();
     for device in &response.devices {
         if device.id.trim().is_empty() || !device_ids.insert(device.id.as_str()) {
@@ -196,11 +215,19 @@ pub(super) fn apply_pull(conn: &Connection, response: &PullResponse) -> Result<(
     }
 
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if let Some(binding) = binding {
+        binding.check_current(&tx)?;
+    }
     let locked_cursor = pull_cursor(&tx)?;
     if response.cursor < locked_cursor || (response.has_more && response.cursor <= locked_cursor) {
         return Err(StoreError::InvalidSyncResponse(
             "pull cursor did not advance as expected".into(),
         ));
+    }
+    // A newer transaction may already have applied this page and then refreshed
+    // the roster. Replaying the page must preserve that newer roster.
+    if response.cursor == locked_cursor && !response.changes.is_empty() {
+        return Ok(());
     }
     for remote in &response.changes {
         if remote.cursor <= locked_cursor {
@@ -292,37 +319,71 @@ pub(super) fn cached_devices(conn: &Connection) -> Result<Vec<DeviceInfo>> {
     Ok(devices)
 }
 
-pub(super) fn bind_cloud(conn: &Connection, url: &str, device_id: &str) -> Result<()> {
+pub(super) fn bind_cloud(
+    conn: &Connection,
+    url: &str,
+    device_id: &str,
+    credential_hash: Option<&str>,
+    replace: bool,
+) -> Result<()> {
     let binding = serde_json::to_string(&(url.trim_end_matches('/'), device_id))?;
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let previous: Option<String> = tx
+    let previous: Option<String> = conn
         .query_row(
             "select value from sync_meta where key='cloud_binding'",
             [],
             |row| row.get(0),
         )
         .optional()?;
-    if previous.as_deref() != Some(&binding) {
-        clear_cloud_cache(&tx)?;
-        tx.execute(
+    let previous_hash: Option<String> = conn
+        .query_row(
+            "select value from sync_meta where key='cloud_credential_hash'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let changed = replace
+        || previous.as_deref() != Some(&binding)
+        || matches!((previous_hash.as_deref(), credential_hash), (Some(a), Some(b)) if a != b);
+    if changed {
+        clear_cloud_cache(conn)?;
+        conn.execute(
             "insert into sync_meta(key,value) values('cloud_binding',?1)",
             [&binding],
         )?;
     }
-    Ok(tx.commit()?)
+    if let Some(hash) = credential_hash
+        && (changed || previous_hash.as_deref() != Some(hash))
+    {
+        conn.execute(
+            "insert into sync_meta(key,value) values('cloud_credential_hash',?1)
+             on conflict(key) do update set value=excluded.value",
+            [hash],
+        )?;
+    }
+    Ok(())
 }
 
-pub(super) fn reset_cloud_cache(conn: &Connection) -> Result<()> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    clear_cloud_cache(&tx)?;
-    Ok(tx.commit()?)
+pub(super) fn cloud_generation(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "select coalesce((select cast(value as integer) from sync_meta where key='cloud_generation'), 0)",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
-fn clear_cloud_cache(conn: &Connection) -> Result<()> {
+pub(super) fn clear_cloud_cache(conn: &Connection) -> Result<()> {
+    let generation = cloud_generation(conn)?
+        .checked_add(1)
+        .ok_or(StoreError::CloudBindingChanged)?;
+    conn.execute(
+        "insert into sync_meta(key,value) values('cloud_generation',?1)
+         on conflict(key) do update set value=excluded.value",
+        [generation.to_string()],
+    )?;
     conn.execute("delete from sync_remote_sessions", [])?;
     conn.execute("delete from sync_devices", [])?;
     conn.execute(
-        "delete from sync_meta where key in ('cloud_binding','last_cloud_sync')",
+        "delete from sync_meta where key in ('cloud_binding','cloud_credential_hash','last_cloud_sync')",
         [],
     )?;
     // Keep per-record revisions and enqueue previously acknowledged states

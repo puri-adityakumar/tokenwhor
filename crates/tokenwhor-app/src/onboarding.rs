@@ -785,18 +785,18 @@ impl Wizard {
         let mut enrollment = None;
         if let Some(db) = &db {
             if let Some(scanned) = scanned {
-                let (config, name) = crate::sync::enroll_locked(
+                let (cloud, name) = crate::sync::enroll_locked(
                     dir,
                     db,
                     self.url.clone(),
                     &self.prefs.device,
                     &self.token,
                 )?;
-                self.saved_config = Ok(Some(config.clone()));
+                self.saved_config = Ok(Some(cloud.config().clone()));
                 self.storage = Storage::Existing;
                 self.paired = true;
                 self.token.clear();
-                enrollment = Some((config, name));
+                enrollment = Some((cloud, name));
                 db.merge_all(scanned, true).map_err(|e| e.to_string())?;
             } else if disconnect {
                 crate::sync::disconnect_locked(dir, db)?;
@@ -811,8 +811,8 @@ impl Wizard {
         self.import = false;
         Preferences::install(profile, dir).map_err(save_error)?;
         self.replacing_profile = false;
-        if let (Some(db), Some((config, name))) = (&db, enrollment) {
-            self.message = match crate::sync::finish_initial_sync(db, &config, &name) {
+        if let Some((cloud, name)) = enrollment {
+            self.message = match crate::sync::finish_initial_sync(&cloud, &name) {
                 crate::sync::Enrollment::Synced(message)
                 | crate::sync::Enrollment::Pending(message) => message,
             };
@@ -977,6 +977,8 @@ mod tests {
         client::save_config(dir.path(), &config).unwrap();
         let source = import_fixture(dir.path());
         let destination = dir.path().join("history-v2.sqlite");
+        let previous_db = HistoryDb::open(&destination).unwrap();
+        let stale = previous_db.configured_cloud(dir.path()).unwrap().unwrap();
         let mut wizard = Wizard::new_in(dir.path(), vec![], true, false, false).unwrap();
         wizard.activate(Action::Local).unwrap();
         wizard.activate(Action::Import).unwrap();
@@ -990,8 +992,8 @@ mod tests {
         let session = &db.read_state("grok").unwrap().sessions[0].session;
         assert_eq!(session.harness.as_str(), "grok");
         assert_eq!(
-            crate::sync::sync_cloud(&db, &config).unwrap_err(),
-            "cloud configuration changed before sync"
+            crate::sync::sync_cloud(&stale).unwrap_err(),
+            "cloud enrollment changed during sync"
         );
     }
 

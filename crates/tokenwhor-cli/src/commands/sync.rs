@@ -8,7 +8,6 @@ use tokenwhor_core::normalize::now_ms;
 use tokenwhor_core::summary::summarize;
 use tokenwhor_store::HistoryDb;
 use tokenwhor_store::data_dir;
-use tokenwhor_sync::client;
 
 use crate::commands::device_name;
 use crate::load::load_for_sync;
@@ -64,9 +63,9 @@ pub fn run_sync(rest: &[String]) -> i32 {
         return 1;
     }
     if !crate::load::offline_requested(rest.iter().any(|arg| arg == "--offline")) {
-        match client::load_config(&data_dir()) {
-            Ok(Some(config)) => {
-                if let Err(err) = super::cloud::sync_cloud(&db, &config) {
+        match db.configured_cloud(&data_dir()) {
+            Ok(Some(cloud)) => {
+                if let Err(err) = super::cloud::sync_cloud(&cloud) {
                     eprintln!("tokenwhor: local history saved; cloud sync is pending: {err}");
                     return 1;
                 }

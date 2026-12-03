@@ -308,3 +308,25 @@ fn device_scoped_history_is_additive_and_pull_rolls_back_malformed_pages() {
     assert_eq!(db.pending_changes(10).unwrap().len(), 1);
     assert_eq!(db.read_state("codex").unwrap().sessions.len(), 1);
 }
+
+#[test]
+fn v1_pull_cursor_tracks_change_pages_and_preserves_newer_rosters_on_retry() {
+    let db = HistoryDb::open_in_memory().unwrap();
+    let make_change = || remote("device-b", 1, None, " ", 1);
+    assert!(db.apply_pull(&response(4, vec![make_change()])).is_err());
+    let mut empty_more = response(4, vec![]);
+    empty_more.has_more = true;
+    assert!(db.apply_pull(&empty_more).is_err());
+    assert_eq!(db.pull_cursor().unwrap(), 0);
+
+    // Older v1 servers permitted a single space as an opaque key.
+    let first = response(1, vec![make_change()]);
+    db.apply_pull(&first).unwrap();
+    let mut newer = response(1, vec![]);
+    newer.devices[0].name = "Renamed".into();
+    db.apply_pull(&newer).unwrap();
+    db.apply_pull(&first).unwrap();
+    assert_eq!(db.cached_devices().unwrap()[0].name, "Renamed");
+    db.apply_pull(&response(4, vec![])).unwrap();
+    assert_eq!(db.pull_cursor().unwrap(), 4);
+}

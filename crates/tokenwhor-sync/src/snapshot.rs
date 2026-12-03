@@ -141,7 +141,7 @@ const MAX_SNAPSHOT_MODELS: usize = 100;
 const MAX_SNAPSHOT_DAYS: usize = 500;
 
 pub fn valid_snapshot_key(key: &str) -> bool {
-    !key.trim().is_empty() && key.len() <= MAX_KEY_BYTES && !key.chars().any(char::is_control)
+    !key.is_empty() && key.len() <= MAX_KEY_BYTES && !key.chars().any(char::is_control)
 }
 
 fn valid_tokens(t: TokenBreakdown) -> bool {

@@ -15,7 +15,7 @@ use std::sync::{
 };
 use std::{
     env,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokenwhor_core::types::TokenBreakdown;
@@ -43,30 +43,93 @@ fn database_config(database_url: &str) -> Result<Config, String> {
         .map_err(|_| "DATABASE_URL is invalid".to_string())?;
     config.connect_timeout(std::time::Duration::from_secs(10));
     if config.get_ssl_mode() == SslMode::Disable {
-        let hosts = config.get_hosts();
-        let addresses = config.get_hostaddrs();
-        let local = if addresses.is_empty() {
-            !hosts.is_empty()
-                && hosts.iter().all(|host| match host {
-                    Host::Tcp(name) => {
-                        name.eq_ignore_ascii_case("localhost")
-                            || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-                    }
-                    #[cfg(unix)]
-                    Host::Unix(_) => true,
-                })
-        } else {
-            // libpq uses hostaddr for the TCP destination when it is present.
-            addresses.iter().all(IpAddr::is_loopback)
-        };
-        if !local {
-            return Err("PostgreSQL TLS cannot be disabled for a non-local host".into());
-        }
-    } else {
-        // The default libpq mode is `prefer`, which can silently downgrade.
-        config.ssl_mode(SslMode::Require);
+        return pin_plaintext_hosts(config);
     }
+    // The default libpq mode is `prefer`, which can silently downgrade.
+    config.ssl_mode(SslMode::Require);
     Ok(config)
+}
+
+fn pin_plaintext_hosts(config: Config) -> Result<Config, String> {
+    const NON_LOCAL: &str = "PostgreSQL TLS cannot be disabled for a non-local host";
+    let hosts = config.get_hosts();
+    let addresses = config.get_hostaddrs();
+    if !addresses.is_empty() {
+        // The driver uses these literal IPs as the TCP destinations.
+        return addresses
+            .iter()
+            .all(IpAddr::is_loopback)
+            .then_some(config)
+            .ok_or_else(|| NON_LOCAL.into());
+    }
+    if hosts.is_empty() {
+        return Err(NON_LOCAL.into());
+    }
+    let ports = config.get_ports();
+    if ports.len() > 1 && ports.len() != hosts.len() {
+        return Err("DATABASE_URL has an invalid number of ports".into());
+    }
+
+    // Config only appends hosts. Rebuild it to replace localhost with both
+    // loopback literals while preserving port pairing and Unix socket fallback.
+    let mut pinned = Config::new();
+    for (i, host) in hosts.iter().enumerate() {
+        let port = ports.get(i).or(ports.first()).copied().unwrap_or(5432);
+        match host {
+            Host::Tcp(name) if name.eq_ignore_ascii_case("localhost") => {
+                pinned.host(Ipv6Addr::LOCALHOST.to_string()).port(port);
+                pinned.host(Ipv4Addr::LOCALHOST.to_string()).port(port);
+            }
+            Host::Tcp(name) => {
+                let ip = name
+                    .parse::<IpAddr>()
+                    .ok()
+                    .filter(IpAddr::is_loopback)
+                    .ok_or(NON_LOCAL)?;
+                pinned.host(ip.to_string()).port(port);
+            }
+            #[cfg(unix)]
+            Host::Unix(path) => {
+                pinned.host_path(path).port(port);
+            }
+        }
+    }
+    pinned
+        .ssl_mode(SslMode::Disable)
+        .ssl_negotiation(config.get_ssl_negotiation())
+        .keepalives(config.get_keepalives())
+        .keepalives_idle(config.get_keepalives_idle())
+        .target_session_attrs(config.get_target_session_attrs())
+        .channel_binding(config.get_channel_binding())
+        .load_balance_hosts(config.get_load_balance_hosts());
+    if let Some(user) = config.get_user() {
+        pinned.user(user);
+    }
+    if let Some(password) = config.get_password() {
+        pinned.password(password);
+    }
+    if let Some(dbname) = config.get_dbname() {
+        pinned.dbname(dbname);
+    }
+    if let Some(options) = config.get_options() {
+        pinned.options(options);
+    }
+    if let Some(name) = config.get_application_name() {
+        pinned.application_name(name);
+    }
+    if let Some(timeout) = config.get_connect_timeout() {
+        pinned.connect_timeout(*timeout);
+    }
+    if let Some(timeout) = config.get_tcp_user_timeout() {
+        pinned.tcp_user_timeout(*timeout);
+    }
+    if let Some(interval) = config.get_keepalives_interval() {
+        pinned.keepalives_interval(interval);
+    }
+    if let Some(retries) = config.get_keepalives_retries() {
+        pinned.keepalives_retries(retries);
+    }
+    Ok(pinned)
 }
 
 #[derive(Clone)]
@@ -813,6 +876,41 @@ mod tests {
                 .get_ssl_mode(),
             SslMode::Require
         );
+    }
+
+    #[test]
+    fn database_plaintext_pins_localhost_and_retains_connection_options() {
+        let config = database_config(
+            "host=localhost,127.0.0.2,::1 port=5511,5512,5513 sslmode=disable \
+             user=example dbname=usage options='-c statement_timeout=1000' \
+             target_session_attrs=read-write keepalives_idle=45",
+        )
+        .unwrap();
+        let mut expected: Config = "host=::1,127.0.0.1,127.0.0.2,::1 port=5511,5511,5512,5513 \
+             sslmode=disable user=example dbname=usage options='-c statement_timeout=1000' \
+             target_session_attrs=read-write keepalives_idle=45"
+            .parse()
+            .unwrap();
+        expected.connect_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(config, expected);
+        assert!(database_config("host=localhost,database.example sslmode=disable").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_plaintext_preserves_unix_socket_fallback() {
+        let config =
+            database_config("host=/var/run/postgresql,localhost port=5433 sslmode=disable")
+                .unwrap();
+        assert_eq!(
+            config.get_hosts(),
+            [
+                Host::Unix("/var/run/postgresql".into()),
+                Host::Tcp("::1".into()),
+                Host::Tcp("127.0.0.1".into())
+            ]
+        );
+        assert_eq!(config.get_ports(), [5433, 5433, 5433]);
     }
     #[test]
     fn token_hash_is_stable_and_not_the_token() {

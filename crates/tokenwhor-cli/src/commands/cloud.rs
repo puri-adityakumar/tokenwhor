@@ -93,8 +93,9 @@ pub fn enroll_device(url: String, name: &str, owner_token: &str) -> i32 {
 }
 
 fn status() -> i32 {
-    match client::load_config(&data_dir()) {
-        Ok(Some(config)) => {
+    let data = data_dir();
+    match client::load_config(&data) {
+        Ok(Some(_)) => {
             let db = match HistoryDb::open(&history_db_path()) {
                 Ok(db) => db,
                 Err(e) => {
@@ -102,29 +103,39 @@ fn status() -> i32 {
                     return 1;
                 }
             };
-            let (pending, last_sync) = match db
-                .pending_change_count()
-                .and_then(|pending| db.last_cloud_sync().map(|last_sync| (pending, last_sync)))
-            {
-                Ok(status) => status,
+            let cloud = match db.configured_cloud(&data) {
+                Ok(Some(cloud)) => cloud,
+                Ok(None) => {
+                    println!("Cloud: disabled");
+                    return 0;
+                }
                 Err(e) => {
                     eprintln!("tokenwhor: could not read sync status: {e}");
                     return 1;
                 }
             };
-            let devices = db.cached_devices().unwrap_or_default();
-            let remote = db.remote_sessions().unwrap_or_default();
+            let cache = match cloud.cache() {
+                Ok(cache) => cache,
+                Err(e) => {
+                    eprintln!("tokenwhor: could not read sync status: {e}");
+                    return 1;
+                }
+            };
+            let config = cloud.config();
+            let pending = cache.pending_changes;
             println!(
                 "Cloud: enabled\nServer: {}\nDevice: {}\nLast sync (epoch ms): {}\nCached devices: {}\nPending changes: {pending}",
                 config.url,
                 config.device_id,
-                last_sync
+                cache
+                    .last_sync_at
                     .map(|t| t.to_string())
                     .unwrap_or_else(|| "never".into()),
-                devices.len()
+                cache.devices.len()
             );
-            for device in devices {
-                let count = remote
+            for device in cache.devices {
+                let count = cache
+                    .remote_sessions
                     .iter()
                     .filter(|(origin, _)| origin == &device.id)
                     .count();
