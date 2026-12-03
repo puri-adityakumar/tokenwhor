@@ -134,7 +134,7 @@ jobs:
       - name: Test native release packages
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: >-
-          cargo test --locked --release -p tokenwhor-cli -p tokenwhor-desktop
+          cargo test --locked --release --no-fail-fast -p tokenwhor-cli -p tokenwhor-desktop
           -p tokenwhor-harnesses -p tokenwhor-store
 
       - uses: actions/upload-artifact@v4
