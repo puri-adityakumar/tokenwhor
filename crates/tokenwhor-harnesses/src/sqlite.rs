@@ -269,15 +269,16 @@ mod tests {
     fn a_pending_wal_disables_the_immutable_retry_even_when_the_open_error_matches() {
         let dir = TempDir::new("pending-wal");
         let path = dir.path("live.sqlite");
-        let _w = writer(&path); // keeps a non-empty -wal beside the database
+        let writer = writer(&path);
         assert!(has_pending_wal(&path));
         let unopenable = rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
             Some("unable to open database file".to_string()),
         );
         assert!(!should_retry_immutable(&unopenable, &path));
-        // same database, WAL gone: the retry is allowed again
-        let _ = fs::remove_file(wal_path(&path));
+        // Closing the last writer checkpoints the WAL and makes the retry safe.
+        writer.close().unwrap();
+        assert!(!has_pending_wal(&path));
         assert!(should_retry_immutable(&unopenable, &path));
         // a non-open error never retries, whatever the WAL state
         let not_a_db = rusqlite::Error::SqliteFailure(

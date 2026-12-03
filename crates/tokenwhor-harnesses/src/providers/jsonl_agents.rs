@@ -659,7 +659,7 @@ mod tests {
         assert!(kimi.error.is_none());
         assert_eq!(kimi.sessions.len(), 1);
         let k = &kimi.sessions[0];
-        assert_eq!(k.id, "s/wire");
+        assert_eq!(k.id, Path::new("s").join("wire").to_string_lossy());
         assert_eq!(k.name, "Kimi CLI session");
         assert_eq!(total_tokens(&k.tokens), 100);
         assert_eq!(k.models[0].provider.as_deref(), Some("gmi"));
