@@ -192,47 +192,55 @@ fn publish_x11_title(title: &str) -> Result<(), Box<dyn Error>> {
     let (connection, screen) = x11rb::connect(None)?;
     let root = connection.setup().roots[screen].root;
     let pid_atom = connection.intern_atom(true, b"_NET_WM_PID")?.reply()?.atom;
-    let list_atom = connection
-        .intern_atom(true, b"_NET_CLIENT_LIST")?
+    let utf8 = connection.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+    let net_name = connection
+        .intern_atom(false, b"_NET_WM_NAME")?
         .reply()?
         .atom;
-    let focused = connection.get_input_focus()?.reply()?.focus;
-    let clients: Vec<_> = if list_atom == 0 {
-        Vec::new()
-    } else {
-        connection
-            .get_property(false, root, list_atom, AtomEnum::WINDOW, 0, u32::MAX)?
-            .reply()?
-            .value32()
-            .into_iter()
-            .flatten()
-            .collect()
-    };
-    for window in std::iter::once(focused).chain(clients) {
-        let Ok(pid) = connection
-            .get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 1)?
-            .reply()
-        else {
-            continue;
-        };
-        if pid.value32().and_then(|mut values| values.next()) != Some(std::process::id()) {
-            continue;
+    // GPUI has already created the X11 window. Walking the server's window
+    // tree also finds unmapped popups and windows in a WM decoration frame.
+    // Retry if the WM reparents a window while we are walking the tree.
+    for attempt in 0..3 {
+        let mut pending = std::collections::VecDeque::from([root]);
+        while let Some(parent) = pending.pop_front() {
+            let Ok(tree) = connection.query_tree(parent)?.reply() else {
+                continue;
+            };
+            for window in tree.children.into_iter().rev() {
+                let Ok(pid) = connection
+                    .get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 1)?
+                    .reply()
+                else {
+                    continue;
+                };
+                if pid.value32().and_then(|mut values| values.next()) != Some(std::process::id()) {
+                    pending.push_back(window);
+                    continue;
+                }
+                let Ok(name) = connection
+                    .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 64)?
+                    .reply()
+                else {
+                    continue;
+                };
+                if name.value == title.as_bytes() {
+                    connection
+                        .change_property8(
+                            PropMode::REPLACE,
+                            window,
+                            net_name,
+                            utf8,
+                            title.as_bytes(),
+                        )?
+                        .check()?;
+                    return Ok(());
+                }
+                pending.push_back(window);
+            }
         }
-        let name = connection
-            .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 64)?
-            .reply()?;
-        if name.value != title.as_bytes() {
-            continue;
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let utf8 = connection.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
-        let net_name = connection
-            .intern_atom(false, b"_NET_WM_NAME")?
-            .reply()?
-            .atom;
-        connection
-            .change_property8(PropMode::REPLACE, window, net_name, utf8, title.as_bytes())?
-            .check()?;
-        break;
     }
-    Ok(())
+    Err("window closed before the X11 title was published".into())
 }
