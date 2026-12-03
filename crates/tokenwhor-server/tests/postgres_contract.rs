@@ -112,26 +112,29 @@ async fn postgres_v1_auth_revision_pull_and_revoke_contract() {
     assert_eq!(status, StatusCode::OK);
     let enrollment: Enrollment = decode(&bytes);
     assert_eq!(enrollment.device.id, rotated.device.id);
-    let (status, bytes) = call(
-        &app,
-        "GET",
-        "/v1/pull?cursor=0&limit=200",
-        Some(&enrollment.token),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let starting_cursor: PullResponse = decode(&bytes);
+    // An empty final page also advances over roster-only events. Start at
+    // this account's current tip even on repeat runs with retained history.
+    let mut tip = 0;
+    loop {
+        let path = format!("/v1/pull?cursor={tip}&limit=200");
+        let (status, bytes) = call(&app, "GET", &path, Some(&enrollment.token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let page: PullResponse = decode(&bytes);
+        tip = page.cursor;
+        if page.changes.is_empty() {
+            break;
+        }
+    }
     for request in [delayed, numbered("duplicate enrollment", 2)] {
         let (status, headers, _) = send(&app, request).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(headers[ENROLLMENT_FLOOR_HEADER], "2");
     }
-    let path = format!("/v1/pull?cursor={}&limit=200", starting_cursor.cursor);
+    let path = format!("/v1/pull?cursor={}&limit=200", tip);
     let (status, bytes) = call(&app, "GET", &path, Some(&enrollment.token), None).await;
     assert_eq!(status, StatusCode::OK, "replacement credential still works");
     let after_delayed: PullResponse = decode(&bytes);
-    assert_eq!(after_delayed.cursor, starting_cursor.cursor);
+    assert_eq!(after_delayed.cursor, tip);
     assert!(after_delayed.devices.contains(&enrollment.device));
 
     let snapshot = UsageSnapshot {
@@ -182,7 +185,7 @@ async fn postgres_v1_auth_revision_pull_and_revoke_contract() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    let pull_path = format!("/v1/pull?cursor={}&limit=200", starting_cursor.cursor);
+    let pull_path = format!("/v1/pull?cursor={}&limit=200", tip);
     let (status, bytes) = call(&app, "GET", &pull_path, Some(&enrollment.token), None).await;
     assert_eq!(status, StatusCode::OK);
     let pull: tokenwhor_sync::protocol::PullResponse = decode(&bytes);
