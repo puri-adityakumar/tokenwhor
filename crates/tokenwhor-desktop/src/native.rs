@@ -246,6 +246,8 @@ fn open_dashboard(harness: Option<HarnessId>, cx: &mut App) -> bool {
         if window.read(cx).is_ok_and(|d| !d.in_setup()) {
             usage.update(cx, Usage::refresh_if_stale);
         }
+        #[cfg(target_os = "linux")]
+        tray::set_x11_title("Tokenwhor", cx);
         return true;
     }
     let bounds = Bounds::centered(None, size(px(990.0), px(640.0)), cx);
