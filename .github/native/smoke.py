@@ -21,6 +21,8 @@ import pyte
 from PIL import Image, ImageGrab, ImageOps, ImageStat
 
 WINDOWS = sys.platform == "win32"
+# Windows release text needs a larger OCR input at the hosted desktop DPI.
+OCR_SCALE = 3 if WINDOWS else 2
 SOURCES = ["--offline", "--no-history", "--sources=claude,qwen"]
 TIMEOUT = 45
 
@@ -312,7 +314,7 @@ def read_screen(rect, path):
     gray = ImageOps.autocontrast(gray)
     with tempfile.TemporaryDirectory(prefix="tokenwhor-ocr-") as temp:
         input_file = Path(temp) / "ocr.png"
-        gray.resize((gray.width * 2, gray.height * 2), Image.Resampling.LANCZOS).save(input_file)
+        gray.resize((gray.width * OCR_SCALE, gray.height * OCR_SCALE), Image.Resampling.LANCZOS).save(input_file)
         output = run(["tesseract", input_file, "stdout", "-l", "eng", "--psm", "11", "tsv"], check=True)
     lines = {}
     for row in csv.DictReader(output.stdout.splitlines(), delimiter="\t"):
@@ -347,7 +349,8 @@ def check_frame(desktop, process, title, label, evidence, *markers, click=None):
                     if phrase == normalized(click):
                         left, top, width, height = (int(words[0][key]) for key in
                                                     ("left", "top", "width", "height"))
-                        return rect[0] + (2 * left + width) // 4, rect[1] + (2 * top + height) // 4
+                        return (rect[0] + (2 * left + width) // (2 * OCR_SCALE),
+                                rect[1] + (2 * top + height) // (2 * OCR_SCALE))
         return None
 
     try:
