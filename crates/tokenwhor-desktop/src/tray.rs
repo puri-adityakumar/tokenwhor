@@ -5,10 +5,10 @@ mod platform;
 #[path = "tray/windows.rs"]
 mod platform;
 
-#[cfg(target_os = "linux")]
-pub use platform::panel_bounds;
 #[cfg(target_os = "windows")]
 pub use platform::position_panel;
+#[cfg(target_os = "linux")]
+pub use platform::{panel_bounds, set_x11_title};
 
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, Cursor, Write};
