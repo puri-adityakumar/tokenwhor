@@ -18,7 +18,7 @@ from pathlib import Path
 
 import psutil
 import pyte
-from PIL import Image, ImageGrab, ImageOps, ImageStat
+from PIL import Image, ImageChops, ImageGrab, ImageOps, ImageStat
 
 WINDOWS = sys.platform == "win32"
 # Windows release text needs a larger OCR input at the hosted desktop DPI.
@@ -273,7 +273,7 @@ class Desktop:
         else:
             run(["xdotool", "key", key]).check_returncode()
 
-    def tray_icon(self):
+    def tray_icon(self, evidence):
         if WINDOWS:
             roots = []
             for class_name in ("Shell_TrayWnd", "NotifyIconOverflowWindow",
@@ -308,7 +308,16 @@ class Desktop:
             if rect is not None:
                 x, y, right, bottom = rect
                 if 24 <= right - x <= 60 and 24 <= bottom - y <= 60:
-                    return (x + right) // 2, (y + bottom) // 2
+                    # XFCE registers the item on D-Bus before it paints the icon.
+                    # Locate its amber artwork in the isolated notification area.
+                    frame = ImageGrab.grab(bbox=rect).convert("RGB")
+                    frame.save(evidence / "tray-panel.png")
+                    red, green, blue = frame.split()
+                    warm = ImageChops.darker(ImageChops.subtract(red, green),
+                                             ImageChops.subtract(green, blue))
+                    mark = warm.point(lambda value: 255 if value >= 20 else 0).getbbox()
+                    if mark is not None:
+                        return x + (mark[0] + mark[2]) // 2, y + (mark[1] + mark[3]) // 2
         return None
 
 
@@ -433,7 +442,7 @@ def check_desktop(binary, env, evidence, timings):
                     "Daily mean", "7-day total 4", "Columns")
 
     with launch(binary, ["--menu-bar"], env, evidence, "tray") as process:
-        icon = wait_for("Tokenwhor notification icon", desktop.tray_icon, process)
+        icon = wait_for("Tokenwhor notification icon", lambda: desktop.tray_icon(evidence), process)
         start = time.perf_counter()
         desktop.click(icon)
         qwen = check_frame(desktop, process, "Tokenwhor Widget", "widget", evidence,
