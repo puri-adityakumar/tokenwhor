@@ -8,7 +8,7 @@ use clap::Parser;
 use crossterm::tty::IsTty;
 
 use tokenwhor_cli::cli::{Cli, Command, VALID, parse_args};
-use tokenwhor_cli::tui::setup::{self, Choice};
+use tokenwhor_cli::tui::setup;
 
 fn main() {
     let cli = Cli::parse();
@@ -25,7 +25,7 @@ fn main() {
     };
     let code = match command {
         Command::Sync { rest } => tokenwhor_cli::commands::sync::run_sync(&rest),
-        Command::Import { rest } => tokenwhor_cli::commands::import::run_import(&rest),
+        Command::Import { path } => tokenwhor_cli::commands::import::run_import(path),
         Command::Service { rest } => tokenwhor_cli::commands::service::run_service(&rest),
         Command::Cloud { rest } => tokenwhor_cli::commands::cloud::run_cloud(&rest),
         Command::Device { rest } => tokenwhor_cli::commands::cloud::run_device(&rest),
@@ -67,6 +67,10 @@ fn run_viewer(cli: &Cli) {
         std::process::exit(2);
     }
 
+    let saved = tokenwhor_app::onboarding::Preferences::load()
+        .ok()
+        .flatten();
+    args.local_sources = saved.as_ref().map(|p| p.sources.clone());
     if args.html {
         // ONE self-contained file: data inlined as JSON, charts as
         // hand-written SVG, theme as CSS custom properties. No CDN, no build
@@ -128,44 +132,20 @@ fn run_viewer(cli: &Cli) {
         std::process::exit(2);
     }
 
-    if args.setup {
-        match setup::run(&args) {
-            Ok(Choice::Local) => {
-                args.offline = true;
-                args.device = "this".into();
+    let plain = std::env::args_os().len() == 1;
+    if args.setup || (plain && saved.is_none()) {
+        let prefs = setup::run(&args);
+        match prefs {
+            Ok(Some(p)) => {
+                args.local_sources = Some(p.sources);
             }
-            Ok(Choice::Connect {
-                url,
-                name,
-                owner_token,
-            }) => {
-                std::process::exit(tokenwhor_cli::commands::cloud::enroll_device(
-                    url,
-                    &name,
-                    &owner_token,
-                ));
-            }
-            Ok(Choice::Sources(ids)) => {
-                let ids: Vec<_> = ids.iter().map(|id| id.as_str()).collect();
-                if ids.is_empty() {
-                    println!("Enabled: (none)\nRun: tokenwhor-rs --sources=");
-                } else {
-                    println!(
-                        "Enabled: {}\nRun: tokenwhor-rs --sources {}",
-                        ids.join(", "),
-                        ids.join(",")
-                    );
-                }
-                return;
-            }
-            Ok(Choice::Cancelled) => return,
-            Err(err) => {
-                eprintln!("tokenwhor-rs: {err}");
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("tokenwhor: {e}");
                 std::process::exit(1);
             }
         }
     }
-
     // The argv pre-scan the colour flags make (TS index.tsx passes process.argv
     // straight through; lib.rs carries the module table).
     let argv: Vec<String> = std::env::args().collect();

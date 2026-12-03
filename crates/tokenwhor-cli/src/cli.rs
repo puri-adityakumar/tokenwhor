@@ -6,21 +6,21 @@
 //! error TEXTS and exit codes match the TS tool, not clap's defaults.
 
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 use tokenwhor_core::types::{HARNESS_IDS, HarnessId};
 
 /// The registry every `--sources` name is checked against (TS `VALID`).
 pub const VALID: [&str; 18] = HARNESS_IDS;
 
-/// Subcommands. Each takes its raw rest
-/// argv so the per-command parsing keeps the TS messages verbatim.
+/// Subcommands. Commands with custom argument handling use the raw remaining
+/// argv to preserve their existing messages.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Scan every harness, merge into local history, publish totals.
     #[command(trailing_var_arg = true, allow_hyphen_values = true)]
     Sync { rest: Vec<String> },
     /// Copy earlier history (old history.sqlite or a backup .json) in.
-    #[command(trailing_var_arg = true, allow_hyphen_values = true)]
-    Import { rest: Vec<String> },
+    Import { path: Option<PathBuf> },
     /// Sync at login and on a schedule (launchd on macOS).
     #[command(trailing_var_arg = true, allow_hyphen_values = true)]
     Service { rest: Vec<String> },
@@ -137,6 +137,7 @@ pub struct CliArgs {
     /// terminal width for --card
     pub width: Option<u64>,
     pub only: Option<Vec<HarnessId>>,
+    pub local_sources: Option<Vec<HarnessId>>,
     /// disable cloud networking while retaining local and cached history
     pub offline: bool,
     /// scan only; bypass retained history and cloud data
@@ -196,6 +197,7 @@ impl CliArgs {
     pub(crate) fn stats_options(&self) -> tokenwhor_app::StatsOptions {
         tokenwhor_app::StatsOptions {
             only: self.only.clone(),
+            local_sources: self.local_sources.clone(),
             offline: self.offline,
             no_history: self.no_history,
             device: self.device.clone(),

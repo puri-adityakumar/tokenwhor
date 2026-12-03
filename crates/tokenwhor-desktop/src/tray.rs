@@ -168,15 +168,14 @@ pub fn acknowledge() {
 }
 
 fn icon() -> Result<(Vec<u8>, u32, u32), png::DecodingError> {
-    let decoder = png::Decoder::new(Cursor::new(include_bytes!("../assets/status-mark.png")));
+    let decoder = png::Decoder::new(Cursor::new(include_bytes!(
+        "../../tokenwhor-app/assets/step.png"
+    )));
     let mut reader = decoder.read_info()?;
     let mut rgba = vec![0; reader.output_buffer_size().expect("embedded icon size")];
     let info = reader.next_frame(&mut rgba)?;
     rgba.truncate(info.buffer_size());
     debug_assert_eq!(info.color_type, png::ColorType::Rgba);
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel[..3].copy_from_slice(&[229, 169, 60]);
-    }
     Ok((rgba, info.width, info.height))
 }
 

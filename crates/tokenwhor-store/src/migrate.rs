@@ -137,7 +137,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(migrate(&conn).unwrap(), vec![3]);
-        let db = crate::HistoryDb { conn };
+        let db = crate::HistoryDb { conn, path: None };
         assert_eq!(db.last_cloud_sync().unwrap(), Some(123));
         assert_eq!(db.pending_change_count().unwrap(), 1);
         assert!(db.last_successful_scans().unwrap().is_empty());

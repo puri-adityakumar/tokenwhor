@@ -2,27 +2,39 @@
 use std::time::{Duration, Instant};
 use tokenwhor_store::HistoryDb;
 use tokenwhor_sync::{
-    client::{CloudConfig, HttpClient},
-    protocol::{PROTOCOL_VERSION, PushRequest},
+    client::{self, CloudConfig, HttpClient},
+    protocol::{MAX_BATCH_SIZE, PROTOCOL_VERSION, PushRequest},
 };
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_BUDGET: Duration = Duration::from_secs(8);
-const MAX_PUSH_BATCHES: usize = 4;
-const MAX_PULL_PAGES: usize = 4;
+pub(crate) const SYNC_PENDING: &str = "Sync is in progress. Refresh to continue.";
 
 /// Shared bounded push/pull operation used by enrollment, explicit sync and
 /// viewer startup. Pending local changes remain queued after network errors.
 pub fn sync_cloud(db: &HistoryDb, config: &CloudConfig) -> Result<(), String> {
+    let _guard = if let Some(dir) = db.parent_directory() {
+        let guard = client::lock_config(dir)?;
+        if client::load_config(dir)?.as_ref() != Some(config) {
+            return Err("cloud configuration changed before sync".into());
+        }
+        Some(guard)
+    } else {
+        None
+    };
+    sync_locked_cloud(db, config)
+}
+
+/// The caller holds the cloud configuration lock while using these credentials.
+pub(crate) fn sync_locked_cloud(db: &HistoryDb, config: &CloudConfig) -> Result<(), String> {
     let deadline = Instant::now() + STARTUP_BUDGET;
     db.bind_cloud(&config.url, &config.device_id)
         .map_err(|e| e.to_string())?;
     db.stage_sync().map_err(|e| e.to_string())?;
-    for _ in 0..MAX_PUSH_BATCHES {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let mut changes = db.pending_changes(200).map_err(|e| e.to_string())?;
+    while Instant::now() < deadline {
+        let mut changes = db
+            .pending_changes(MAX_BATCH_SIZE)
+            .map_err(|e| e.to_string())?;
         if changes.is_empty() {
             break;
         }
@@ -51,15 +63,13 @@ pub fn sync_cloud(db: &HistoryDb, config: &CloudConfig) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     let mut pull_finished = false;
-    for _ in 0..MAX_PULL_PAGES {
-        if Instant::now() >= deadline {
-            break;
-        }
+    while Instant::now() < deadline {
         let client = HttpClient::new(
             config,
             REQUEST_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
         )?;
-        let response = client.pull(db.pull_cursor().map_err(|e| e.to_string())?)?;
+        let cursor = db.pull_cursor().map_err(|e| e.to_string())?;
+        let response = client.pull(cursor)?;
         let more = response.has_more;
         db.apply_pull(&response).map_err(|e| e.to_string())?;
         if !more {
@@ -68,9 +78,75 @@ pub fn sync_cloud(db: &HistoryDb, config: &CloudConfig) -> Result<(), String> {
         }
     }
     if !pull_finished || !db.finish_cloud_sync().map_err(|e| e.to_string())? {
-        return Err("sync partially completed; remaining changes will continue on next use".into());
+        return Err(SYNC_PENDING.into());
     }
     Ok(())
+}
+
+pub enum Enrollment {
+    Synced(String),
+    Pending(String),
+}
+
+/// Enroll and retain the issued device credential before the first bounded sync.
+pub fn enroll(
+    url: String,
+    name: &str,
+    owner_token: &str,
+    only: Option<&[tokenwhor_core::types::HarnessId]>,
+    paths: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Enrollment, (i32, String)> {
+    if name.trim().is_empty() {
+        return Err((2, "--name must not be empty".into()));
+    }
+    let validation = CloudConfig {
+        url: url.clone(),
+        device_id: "validation".into(),
+        token: "validation".into(),
+    };
+    HttpClient::new(&validation, REQUEST_TIMEOUT).map_err(|e| (2, e))?;
+    let db =
+        HistoryDb::open(&tokenwhor_store::history_db_path()).map_err(|e| (1, e.to_string()))?;
+    let scanned = crate::load::load_with_paths(only, None, paths).map_err(|e| (1, e))?;
+    db.merge_all(scanned, true).map_err(|e| {
+        (
+            1,
+            format!("enrollment stopped; local history was not retained: {e}"),
+        )
+    })?;
+    let data_dir = tokenwhor_store::data_dir();
+    let _guard = client::lock_config(&data_dir).map_err(|e| (1, e))?;
+    let id = db.device_id().map_err(|e| (1, e.to_string()))?;
+    let enrollment =
+        client::enroll_installation(&url, owner_token, name, Some(&id), REQUEST_TIMEOUT)
+            .map_err(|e| (1, format!("enrollment failed: {e}")))?;
+    let config = CloudConfig {
+        url,
+        device_id: enrollment.device.id,
+        token: enrollment.token,
+    };
+    client::save_config(&data_dir, &config).map_err(|e| (1, e))?;
+    if let Err(e) = db
+        .reset_cloud_cache()
+        .map_err(|e| e.to_string())
+        .and_then(|()| sync_locked_cloud(&db, &config))
+    {
+        return Ok(Enrollment::Pending(format!(
+            "enrolled; initial sync is pending: {e}"
+        )));
+    }
+    Ok(Enrollment::Synced(format!(
+        "Enrolled {} and completed initial sync.",
+        enrollment.device.name
+    )))
+}
+
+pub fn disconnect() -> Result<(), String> {
+    let db = HistoryDb::open(&tokenwhor_store::history_db_path()).map_err(|e| e.to_string())?;
+    let data_dir = tokenwhor_store::data_dir();
+    let _guard = client::lock_config(&data_dir)?;
+    client::remove_config(&data_dir)?;
+    db.reset_cloud_cache().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -87,29 +163,35 @@ mod tests {
     };
 
     fn mock_response(body: Vec<u8>, status: &str) -> (String, thread::JoinHandle<()>) {
+        mock_responses(vec![body], status)
+    }
+
+    fn mock_responses(bodies: Vec<Vec<u8>>, status: &str) -> (String, thread::JoinHandle<()>) {
         let status = status.to_string();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0u8; 512];
-            loop {
-                let n = stream.read(&mut buf).unwrap();
-                if n == 0 {
-                    break;
+            for body in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 512];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
                 }
-                request.extend_from_slice(&buf[..n]);
-                if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
             }
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(head.as_bytes()).unwrap();
-            stream.write_all(&body).unwrap();
         });
         (format!("http://{address}"), handle)
     }
@@ -166,6 +248,40 @@ mod tests {
     }
 
     #[test]
+    fn first_sync_drains_more_than_four_pages_within_its_budget() {
+        let pages = (1..=6)
+            .map(|cursor| {
+                serde_json::to_vec(&PullResponse {
+                    protocol_version: PROTOCOL_VERSION,
+                    cursor,
+                    has_more: cursor < 6,
+                    devices: vec![],
+                    changes: vec![RemoteChange {
+                        cursor,
+                        device_id: "other".into(),
+                        change: SyncChange {
+                            key: format!("key-{cursor}"),
+                            revision: 1,
+                            snapshot: None,
+                        },
+                    }],
+                })
+                .unwrap()
+            })
+            .collect();
+        let (url, server) = mock_responses(pages, "200 OK");
+        let db = HistoryDb::open_in_memory().unwrap();
+        let config = CloudConfig {
+            url,
+            device_id: "local".into(),
+            token: "synthetic-token".into(),
+        };
+        sync_cloud(&db, &config).unwrap();
+        assert_eq!(db.pull_cursor().unwrap(), 6);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn failed_mock_http_leaves_pull_cursor_unchanged() {
         let (url, server) = mock_response(Vec::new(), "503 Service Unavailable");
         let db = HistoryDb::open_in_memory().unwrap();
@@ -179,6 +295,44 @@ mod tests {
         assert_eq!(db.pull_cursor().unwrap(), 0);
         assert!(db.remote_sessions().unwrap().is_empty());
         assert_eq!(db.last_cloud_sync().unwrap(), None);
+    }
+
+    #[test]
+    fn a_stale_config_cannot_rebind_the_cache_or_contact_the_previous_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = HistoryDb::open(&dir.path().join("history.sqlite")).unwrap();
+        let previous_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        previous_server.set_nonblocking(true).unwrap();
+        let previous = CloudConfig {
+            url: format!("http://{}", previous_server.local_addr().unwrap()),
+            device_id: "local".into(),
+            token: "previous-test-token".into(),
+        };
+        let current = CloudConfig {
+            url: "https://current.example".into(),
+            device_id: "local".into(),
+            token: "current-test-token".into(),
+        };
+        client::save_config(dir.path(), &current).unwrap();
+        db.bind_cloud(&current.url, &current.device_id).unwrap();
+        db.apply_pull(&PullResponse {
+            protocol_version: PROTOCOL_VERSION,
+            cursor: 5,
+            has_more: false,
+            devices: vec![],
+            changes: vec![],
+        })
+        .unwrap();
+
+        assert_eq!(
+            sync_cloud(&db, &previous).unwrap_err(),
+            "cloud configuration changed before sync"
+        );
+        assert_eq!(db.pull_cursor().unwrap(), 5);
+        assert_eq!(
+            previous_server.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

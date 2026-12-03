@@ -1,11 +1,11 @@
 //! Opt-in cloud enrollment and device administration.
 use std::path::Path;
 
-use crate::{commands::device_name, load::load_all};
+use crate::commands::device_name;
 use tokenwhor_app::sync::REQUEST_TIMEOUT;
 pub use tokenwhor_app::sync::sync_cloud;
 use tokenwhor_store::{HistoryDb, data_dir, history_db_path};
-use tokenwhor_sync::client::{self, CloudConfig, HttpClient};
+use tokenwhor_sync::client::{self, HttpClient};
 
 pub fn run_cloud(rest: &[String]) -> i32 {
     if token_argument_passed(rest) {
@@ -76,81 +76,20 @@ fn enroll(rest: &[String]) -> i32 {
 /// Shared by the headless command and interactive setup. The owner token
 /// stays in memory while the issued device token is saved for later sync.
 pub fn enroll_device(url: String, name: &str, owner_token: &str) -> i32 {
-    if name.trim().is_empty() {
-        eprintln!("tokenwhor: --name must not be empty");
-        return 2;
-    }
-    let validation_config = CloudConfig {
-        url: url.clone(),
-        device_id: "validation-only".into(),
-        token: "validation-only".into(),
-    };
-    if let Err(error) = HttpClient::new(&validation_config, REQUEST_TIMEOUT) {
-        eprintln!("tokenwhor: {error}");
-        return 2;
-    }
-    let db = match HistoryDb::open(&history_db_path()) {
-        Ok(db) => db,
-        Err(e) => {
-            eprintln!("tokenwhor: {e}");
-            return 1;
+    match tokenwhor_app::sync::enroll(url, name, owner_token, None, None) {
+        Ok(tokenwhor_app::sync::Enrollment::Pending(message)) => {
+            eprintln!("tokenwhor: {message}");
+            1
         }
-    };
-    let scanned = match load_all(None, None) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("tokenwhor: {e}");
-            return 1;
+        Ok(tokenwhor_app::sync::Enrollment::Synced(message)) => {
+            println!("{message}");
+            0
         }
-    };
-    if let Err(e) = db.merge_all(scanned, true) {
-        eprintln!("tokenwhor: enrollment stopped; local history was not retained: {e}");
-        return 1;
-    }
-    let installation_id = match db.device_id() {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!("tokenwhor: could not read installation identity: {e}");
-            return 1;
-        }
-    };
-    let enrollment = match client::enroll_installation(
-        &url,
-        owner_token,
-        name,
-        Some(&installation_id),
-        REQUEST_TIMEOUT,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("tokenwhor: enrollment failed: {e}");
-            return 1;
-        }
-    };
-    let config = CloudConfig {
-        url,
-        device_id: enrollment.device.id.clone(),
-        token: enrollment.token,
-    };
-    if let Err(e) = db.reset_cloud_cache() {
-        eprintln!("tokenwhor: enrolled but local sync state could not be reset: {e}");
-        return 1;
-    }
-    if let Err(e) = client::save_config(&data_dir(), &config) {
-        eprintln!("tokenwhor: device enrolled but local config could not be saved: {e}");
-        return 1;
-    }
-    match sync_cloud(&db, &config) {
-        Ok(()) => println!(
-            "Enrolled {} and completed initial sync.",
-            enrollment.device.name
-        ),
-        Err(e) => {
-            eprintln!("tokenwhor: enrolled; initial sync is pending: {e}");
-            return 1;
+        Err((code, message)) => {
+            eprintln!("tokenwhor: {message}");
+            code
         }
     }
-    0
 }
 
 fn status() -> i32 {
@@ -211,11 +150,7 @@ fn status() -> i32 {
 }
 
 fn disable() -> i32 {
-    let result = (|| -> Result<(), String> {
-        let db = HistoryDb::open(&history_db_path()).map_err(|e| e.to_string())?;
-        db.reset_cloud_cache().map_err(|e| e.to_string())?;
-        client::remove_config(&data_dir())
-    })();
+    let result = tokenwhor_app::sync::disconnect();
     match result {
         Ok(()) => {
             println!("Cloud sync disabled; local history is retained.");

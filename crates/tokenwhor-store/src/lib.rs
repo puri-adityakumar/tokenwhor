@@ -166,7 +166,21 @@ pub fn history_db_path() -> PathBuf {
 /// The old local database; only `import` reads it now (TS `historyPath`,
 /// history.ts:9).
 pub fn legacy_history_path() -> PathBuf {
-    data_dir().join("history.sqlite")
+    let local = data_dir().join("history.sqlite");
+    if local.is_file() || std::env::var_os("TOKENWHOR_DATA_DIR").is_some() {
+        return local;
+    }
+    let old_base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|p| PathBuf::from(p).join(".local/share"))
+        });
+    old_base
+        .map(|p| p.join("tokenwhor/history.sqlite"))
+        .filter(|p| p.is_file())
+        .unwrap_or(local)
 }
 
 #[cfg(unix)]
@@ -201,6 +215,7 @@ fn restrict_permissions(_path: &Path) {}
 /// stores share one set of retention rules.
 pub struct HistoryDb {
     conn: Connection,
+    path: Option<PathBuf>,
 }
 
 /// Source scans with readable data, including readable sources with no usage.
@@ -234,7 +249,10 @@ impl HistoryDb {
         restrict_permissions(path);
         conn.busy_timeout(Duration::from_millis(2000))?;
         migrate::migrate(&conn)?;
-        Ok(HistoryDb { conn })
+        Ok(HistoryDb {
+            conn,
+            path: Some(path.to_owned()),
+        })
     }
 
     /// An in-memory history, for tests (TS `new UsageHistory(':memory:')`).
@@ -242,7 +260,17 @@ impl HistoryDb {
         let conn = Connection::open_in_memory()?;
         conn.busy_timeout(Duration::from_millis(2000))?;
         migrate::migrate(&conn)?;
-        Ok(HistoryDb { conn })
+        Ok(HistoryDb { conn, path: None })
+    }
+
+    /// Directory shared by the on-disk database and its cloud configuration.
+    pub fn parent_directory(&self) -> Option<&Path> {
+        let parent = self.path.as_deref()?.parent()?;
+        Some(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })
     }
 
     /// Stable random identity for this local SQLite history. Owner-authorized
@@ -338,6 +366,16 @@ impl HistoryDb {
             return Ok(None);
         }
         Ok(Some(Self::open(path)?))
+    }
+
+    /// Stored agents with retained sessions, including agents excluded from live scans.
+    pub fn retained_session_sources(&self) -> Result<Vec<HarnessId>> {
+        let mut stmt = self
+            .conn
+            .prepare("select distinct harness from sessions order by harness")?;
+        Ok(stmt
+            .query_map([], |row| Ok(HarnessId::new(&row.get::<_, String>(0)?)))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Everything this store holds, grouped by harness: two queries however

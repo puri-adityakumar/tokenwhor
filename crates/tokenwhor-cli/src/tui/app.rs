@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ratatui::backend::CrosstermBackend;
@@ -21,7 +21,7 @@ use crate::color as color_flags;
 use tokenwhor_app::dashboard::{
     HarnessRow, Metric, Pattern, Plot, WEEK, Week, harness_rows, known_cost,
 };
-use tokenwhor_app::load::{HostedInfo, LoadedHistory, SourceHealth, load_with_history};
+use tokenwhor_app::load::{HostedInfo, LoadedHistory, SourceHealth, load_for_view};
 use tokenwhor_app::sessions_for_range;
 use tokenwhor_core::format::fmt_tokens;
 
@@ -29,7 +29,7 @@ use super::footer::{HINTS, Hint, footer_at};
 use super::shell::{SIDEBAR_WIDTH, has_sidebar, main_width, status_bar_at};
 use super::tabbar::{TabBarLayout, tab_bar_at};
 use super::tabs::{DEFAULT_TAB, TABS};
-use super::theme::{Theme, next_theme_id, save_theme_in, startup_theme};
+use super::theme::{DEFAULT_THEME, Theme, next_theme_id, save_theme_in, startup_theme};
 use super::views::Sort;
 use super::views::chrome::{
     compact_header, failed_count, filter_row, footer_line, help_lines, live_hints,
@@ -176,6 +176,7 @@ pub struct App {
     week: Option<Week>,
     copy_summary: bool,
     copied: bool,
+    profile_label: Option<String>,
     pub help: bool,
     pub watch: bool,
     pub active_only: bool,
@@ -187,11 +188,7 @@ pub struct App {
     pub agg: Option<Aggregate>,
     pub sessions: Vec<SessionUsage>,
     // config
-    pub only: Option<Vec<HarnessId>>,
-    pub offline: bool,
-    pub no_history: bool,
-    pub device: String,
-    pub scan_timeout_ms: Option<u64>,
+    pub options: tokenwhor_app::StatsOptions,
     pub theme_id: &'static str,
     pub level: u8,
     /// views that render real content this phase — hints for the rest are dead
@@ -224,7 +221,7 @@ impl App {
             graph_day_back: 0,
             graph_metric: Metric::Tokens,
             graph_plot: Plot::Stacked,
-            pattern: Pattern::startup(),
+            pattern: Pattern::default(),
             graph_source: None,
             legacy_graph: false,
             harness_index: 0,
@@ -235,6 +232,7 @@ impl App {
             week: None,
             copy_summary: false,
             copied: false,
+            profile_label: None,
             help: false,
             watch: args.watch,
             active_only: false,
@@ -244,15 +242,22 @@ impl App {
             tick: 0,
             agg: None,
             sessions: Vec::new(),
-            only: args.only.clone(),
-            offline: args.offline,
-            no_history: args.no_history,
-            device: args.device.clone(),
-            scan_timeout_ms: args.scan_timeout_ms,
-            theme_id: startup_theme(level),
+            options: args.stats_options(),
+            theme_id: DEFAULT_THEME,
             level,
             live_tabs: TABS.to_vec(),
         }
+    }
+
+    fn for_terminal(args: &CliArgs, level: u8) -> App {
+        let mut app = Self::new(args, level);
+        app.theme_id = startup_theme(level);
+        app.pattern = Pattern::startup();
+        app.profile_label = tokenwhor_app::onboarding::Preferences::load()
+            .ok()
+            .flatten()
+            .map(|p| format!("{} · {}", p.initials(), p.display_name()));
+        app
     }
 
     pub fn theme(&self) -> Theme {
@@ -343,16 +348,11 @@ impl App {
             return; // the in-flight guard: rapid keypresses queue no extra scans
         }
         self.scanning = true;
-        let only = self.only.clone();
-        let offline = self.offline;
-        let no_history = self.no_history;
-        let device = self.device.clone();
-        let timeout = self.scan_timeout_ms;
+        let options = self.options.clone();
         let tx = tx.clone();
         let days = self.requested_days;
         std::thread::spawn(move || {
-            let result = load_with_history(only.as_deref(), offline, no_history, timeout, &device)
-                .map(|loaded| PreparedScan::new(loaded, days));
+            let result = load_for_view(&options).map(|loaded| PreparedScan::new(loaded, days));
             let _ = tx.send(Msg::Scanned(Box::new(result)));
         });
     }
@@ -448,6 +448,15 @@ fn handle_key(app: &mut App, key: crossterm::event::KeyEvent, tx: &mpsc::Sender<
             }
             // the in-flight guard in scan() ignores a second press, exactly
             // like the TS `if (scanInFlight.current) return` (App.tsx:160)
+            app.scan(tx);
+        }
+        KeyCode::Char('d') if !app.scanning && app.hosted.local_device_id.is_some() => {
+            app.options.device = if app.options.device == "all" {
+                "this"
+            } else {
+                "all"
+            }
+            .into();
             app.scan(tx);
         }
         KeyCode::Char('w') => app.watch = !app.watch,
@@ -817,7 +826,13 @@ impl App {
             );
             Screen {
                 wide: true,
-                sidebar: sidebar_lines(&theme, self.tab, failed, self.no_history),
+                sidebar: sidebar_lines(
+                    &theme,
+                    self.tab,
+                    failed,
+                    self.options.no_history,
+                    self.profile_label.as_deref(),
+                ),
                 view: view_lines,
                 view_scroll,
                 filter,
@@ -1024,40 +1039,38 @@ pub fn run(args: &super::super::cli::CliArgs, argv: &[String]) -> Result<(), Str
     let mut terminal = Terminal::new(backend).map_err(|e| format!("terminal: {e}"))?;
     terminal.clear().ok();
 
-    let (tx, rx): (mpsc::Sender<Msg>, Receiver<Msg>) = mpsc::channel();
-    // input thread: raw crossterm events -> the loop
-    {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            loop {
-                match crossterm::event::read() {
-                    Ok(crossterm::event::Event::Key(key)) => {
-                        if tx.send(Msg::Key(key)).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(crossterm::event::Event::Resize(_, _)) => {
-                        if tx.send(Msg::Resize).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => return,
-                }
-            }
-        });
-    }
-
-    let mut app = App::new(args, level);
+    let (mut tx, mut rx) = mpsc::channel();
+    let mut viewer_args = args.clone();
+    let mut app = App::for_terminal(args, level);
     app.scan(&tx);
     let mut last_scan = Instant::now();
 
     let result = loop {
         // redraw on every wake-up; ticks drive the spinner, the watch timer and
-        match rx.recv_timeout(Duration::from_millis(250)) {
+        let next = match rx.try_recv() {
+            Err(TryRecvError::Empty)
+                if crossterm::event::poll(Duration::from_millis(120))
+                    .map_err(|e| e.to_string())? =>
+            {
+                match crossterm::event::read().map_err(|e| e.to_string())? {
+                    crossterm::event::Event::Key(key) => Ok(Msg::Key(key)),
+                    crossterm::event::Event::Resize(_, _) => Ok(Msg::Resize),
+                    _ => continue,
+                }
+            }
+            message => message,
+        };
+        match next {
             Ok(Msg::Key(key)) => {
                 let key = filter_key_event(key);
-                if let Some(key) = key
+                if key.is_some_and(|k| k.code == crossterm::event::KeyCode::F(2)) {
+                    if let Some(prefs) = super::setup::show(args, &mut terminal)? {
+                        viewer_args.local_sources = Some(prefs.sources);
+                        (tx, rx) = mpsc::channel();
+                        app = App::for_terminal(&viewer_args, level);
+                        app.scan(&tx);
+                    }
+                } else if let Some(key) = key
                     && !handle_key(&mut app, key, &tx)
                 {
                     break Ok(());
@@ -1068,7 +1081,7 @@ pub fn run(args: &super::super::cli::CliArgs, argv: &[String]) -> Result<(), Str
                 app.apply_prepared(*result);
                 last_scan = Instant::now();
             }
-            Err(RecvTimeoutError::Timeout) => {
+            Err(TryRecvError::Empty) => {
                 // Advance the spinner and check the watch timer.
                 app.tick = app.tick.wrapping_add(1);
 
@@ -1079,7 +1092,7 @@ pub fn run(args: &super::super::cli::CliArgs, argv: &[String]) -> Result<(), Str
                     continue;
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break Err("event loop closed".to_string()),
+            Err(TryRecvError::Disconnected) => break Err("event loop closed".to_string()),
         }
         if std::mem::take(&mut app.copy_summary)
             && let Some(summary) = app.week_summary()
@@ -1159,10 +1172,10 @@ mod tests {
         let mut app = seeded();
         app.tab = "health";
         app.scroll = 12;
-        app.only = Some(Vec::new());
-        app.no_history = true;
-        app.offline = true;
-        app.device = "this".into();
+        app.options.only = Some(Vec::new());
+        app.options.no_history = true;
+        app.options.offline = true;
+        app.options.device = "this".into();
         app.apply_scan(Err("history unavailable".into()));
         assert_eq!(app.agg.as_ref().unwrap().grand_total, 5_000_000);
 
@@ -1273,9 +1286,9 @@ mod tests {
         let mut app = seeded();
         app.harnesses = None;
         app.agg = None;
-        app.only = Some(Vec::new());
-        app.offline = true;
-        app.no_history = true;
+        app.options.only = Some(Vec::new());
+        app.options.offline = true;
+        app.options.no_history = true;
         assert!(!app.scanning);
         let (tx, rx) = mpsc::channel();
         app.scan(&tx);

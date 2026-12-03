@@ -51,15 +51,15 @@ impl StatusItem {
         let target = Target::alloc(mtm).set_ivars(tx);
         // SAFETY: initialize the allocated NSObject subclass before installing it as the target.
         let target: Retained<Target> = unsafe { msg_send![super(target), init] };
-        let data = NSData::with_bytes(include_bytes!("../assets/status-mark.png"));
+        let data = NSData::with_bytes(include_bytes!("../../tokenwhor-app/assets/step.png"));
         if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
             image.setSize(NSSize::new(18.0, 18.0));
-            image.setTemplate(true);
+            image.setTemplate(false);
             button.setImage(Some(&image));
         } else {
-            button.setTitle(&NSString::from_str("TokenWhor"));
+            button.setTitle(&NSString::from_str("Tokenwhor"));
         }
-        button.setToolTip(Some(&NSString::from_str("TokenWhor usage")));
+        button.setToolTip(Some(&NSString::from_str("Tokenwhor usage")));
         // SAFETY: the selector is implemented by Target and StatusItem retains the target
         // until the status item is removed.
         unsafe {

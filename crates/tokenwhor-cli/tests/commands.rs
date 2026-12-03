@@ -106,6 +106,51 @@ fn import_names_a_missing_source_and_exits_2() {
 }
 
 #[test]
+fn import_rejects_unknown_options_and_extra_paths_without_opening_the_store() {
+    let home = TempDir::new("import-arguments");
+    let fixture = home.0.join("backup.json");
+    backup_fixture(&fixture);
+    for args in [
+        vec!["--oops"],
+        vec![fixture.to_str().unwrap(), "extra.json"],
+    ] {
+        let out = isolated_cli(&home.0)
+            .env("TOKENWHOR_DATA_DIR", &home.0)
+            .arg("import")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!home.0.join("history-v2.sqlite").exists());
+    }
+}
+
+#[test]
+fn reports_use_saved_sources_unless_the_cli_overrides_them() {
+    let home = TempDir::new("saved-sources");
+    std::fs::write(
+        home.0.join("profile.json"),
+        r#"{"device":"Fixture","sources":[]}"#,
+    )
+    .unwrap();
+    for (args, harness_count) in [(vec![], 0), (vec!["--sources", "qwen"], 1)] {
+        let out = isolated_cli(&home.0)
+            .env("TOKENWHOR_DATA_DIR", &home.0)
+            .args(["--json", "--no-history"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["harnesses"].as_array().unwrap().len(), harness_count);
+    }
+}
+
+#[test]
 fn sync_scans_writes_the_summary_and_a_backup() {
     // A fake $HOME with no harness data at all: every collector answers
     // uninstalled, the merge is empty, and sync still publishes.

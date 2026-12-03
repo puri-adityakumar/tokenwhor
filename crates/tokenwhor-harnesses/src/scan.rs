@@ -121,6 +121,7 @@ pub fn collect_harness_with(
     }
     let mut child = match Command::new(&cmd.program)
         .args(&cmd.args)
+        .env("TOKENWHOR_COLLECT_PATH", &provider.info.data_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

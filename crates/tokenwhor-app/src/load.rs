@@ -133,7 +133,21 @@ pub fn load_all(
     only: Option<&[HarnessId]>,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<HarnessResult>, String> {
-    let all = providers();
+    let prefs = crate::onboarding::Preferences::load()?;
+    load_with_paths(only, timeout_ms, prefs.as_ref().map(|p| &p.paths))
+}
+
+pub(crate) fn load_with_paths(
+    only: Option<&[HarnessId]>,
+    timeout_ms: Option<u64>,
+    paths: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<HarnessResult>, String> {
+    let mut all = providers();
+    for p in &mut all {
+        if let Some(path) = paths.and_then(|paths| paths.get(p.info.id.as_str())) {
+            p.info.data_path.clone_from(path);
+        }
+    }
     let selected: Vec<_> = match only {
         Some(list) => all
             .into_iter()
@@ -228,6 +242,28 @@ pub fn merge_history(
     }
 }
 
+/// Feed retained sources through the normal history merge without scanning their logs.
+fn include_retained_sources(live: &mut Vec<HarnessResult>, db: &HistoryDb) -> Result<(), String> {
+    for id in db
+        .retained_session_sources()
+        .map_err(|err| err.to_string())?
+    {
+        if !live.iter().any(|source| source.id == id) {
+            live.push(HarnessResult {
+                name: id.to_string(),
+                id,
+                installed: false,
+                data_path: String::new(),
+                sessions: vec![],
+                error: None,
+                coverage: None,
+                quotas: None,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Scan local logs, persist them, and merge retained history. Offline disables
 /// cloud networking at the caller; local history stays available. `no_history`
 /// is the explicit live-only mode.
@@ -238,6 +274,32 @@ pub fn load_with_history(
     scan_timeout_ms: Option<u64>,
     device_selector: &str,
 ) -> Result<LoadedHistory, String> {
+    load_for_view(&crate::StatsOptions {
+        only: only.map(<[HarnessId]>::to_vec),
+        offline,
+        no_history,
+        scan_timeout_ms,
+        device: device_selector.into(),
+        ..Default::default()
+    })
+}
+
+pub fn load_for_view(options: &crate::StatsOptions) -> Result<LoadedHistory, String> {
+    load_observing_devices(options, |_, _, _| {})
+}
+
+pub(crate) fn load_observing_devices(
+    options: &crate::StatsOptions,
+    observe: impl FnOnce(
+        &[HarnessResult],
+        &[(String, tokenwhor_sync::protocol::UsageSnapshot)],
+        &HostedInfo,
+    ),
+) -> Result<LoadedHistory, String> {
+    let only = options.only.as_deref();
+    let scan_sources = only.or(options.local_sources.as_deref());
+    let scan_timeout_ms = options.scan_timeout_ms;
+    let device_selector = options.device.as_str();
     let device_selector = if device_selector.is_empty() {
         "all"
     } else {
@@ -247,19 +309,26 @@ pub fn load_with_history(
         selected_device: device_selector.into(),
         ..HostedInfo::off()
     };
-    if no_history {
+    if options.no_history {
         if device_selector != "all" && device_selector != "this" {
             return Err("--device selection requires retained history".into());
         }
-        return Ok(LoadedHistory::from_local(
-            load_all(only, scan_timeout_ms)?,
-            hosted,
-        ));
+        let local = load_all(scan_sources, scan_timeout_ms)?;
+        observe(&local, &[], &hosted);
+        return Ok(LoadedHistory::from_local(local, hosted));
     }
     let db = HistoryDb::open(&history_db_path())
         .map_err(|err| format!("local history unavailable: {err}"))?;
-    let live = load_all(only, scan_timeout_ms)?;
+    let mut live = load_all(scan_sources, scan_timeout_ms)?;
+    if only.is_none() && options.local_sources.is_some() {
+        include_retained_sources(&mut live, &db)?;
+    }
     let mut loaded = LoadedHistory::from_local(merge_history(live, &db, true), hosted);
+    if let Some(selected) = scan_sources {
+        loaded
+            .source_health
+            .retain(|source| selected.contains(&source.id));
+    }
     let stored_scans = db.last_successful_scans().map_err(|e| e.to_string())?;
     for source in &mut loaded.source_health {
         source.last_successful_scan_at = source
@@ -268,7 +337,15 @@ pub fn load_with_history(
     }
     let local = &mut loaded.harnesses;
     let hosted = &mut loaded.hosted;
-    let config = match client::load_config(&data_dir()) {
+    let data_dir = data_dir();
+    let config = client::load_config(&data_dir).and_then(|config| {
+        if config.is_none() {
+            return Ok(None);
+        }
+        let guard = client::lock_config(&data_dir)?;
+        Ok(client::load_config(&data_dir)?.map(|config| (guard, config)))
+    });
+    let config = match config {
         Ok(config) => config,
         Err(error) => {
             hosted.cloud_state = "error";
@@ -276,21 +353,32 @@ pub fn load_with_history(
             None
         }
     };
-    if let Some(config) = config {
+    if let Some((_guard, config)) = config {
         db.bind_cloud(&config.url, &config.device_id)
             .map_err(|e| e.to_string())?;
         hosted.local_device_id = Some(config.device_id.clone());
         hosted.state = HostedState::On;
-        if offline_requested(offline) {
+        if offline_requested(options.offline) {
             hosted.cloud_state = "offline";
-        } else if let Err(error) = crate::sync::sync_cloud(&db, &config) {
-            hosted.cloud_state = "offline-cache";
+        } else if let Err(error) = crate::sync::sync_locked_cloud(&db, &config) {
+            hosted.cloud_state = if error == crate::sync::SYNC_PENDING {
+                "pending"
+            } else {
+                "offline-cache"
+            };
             hosted.error = Some(error);
         } else {
             hosted.cloud_state = "synced";
         }
         hosted.devices = db.cached_devices().map_err(|e| e.to_string())?;
-        let remote = db.remote_sessions().map_err(|e| e.to_string())?;
+        let remote = match db.remote_sessions() {
+            Ok(remote) => remote,
+            Err(error) => {
+                hosted.cloud_state = "error";
+                hosted.error = Some(error.to_string());
+                Vec::new()
+            }
+        };
         hosted.last_sync_at = db.last_cloud_sync().map_err(|e| e.to_string())?;
         let mut counts = BTreeMap::<String, usize>::new();
         for (origin, _) in &remote {
@@ -300,6 +388,7 @@ pub fn load_with_history(
         if !hosted.includes_local() && !hosted.devices.iter().any(|d| d.id == device_selector) {
             return Err(format!("unknown device ID: {device_selector}"));
         }
+        observe(local, &remote, hosted);
         *local = projection::combine(
             std::mem::take(local),
             &remote,
@@ -308,10 +397,34 @@ pub fn load_with_history(
         )?;
     } else if device_selector != "all" && device_selector != "this" {
         return Err("--device ID requires an enrolled cloud device".into());
+    } else {
+        observe(local, &[], hosted);
     }
     if let Some(selected) = only {
         local.retain(|h| selected.contains(&h.id));
     }
     hosted.pending_changes = Some(db.pending_change_count().map_err(|e| e.to_string())?);
     Ok(loaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokenwhor_core::testing::{r, s};
+
+    #[test]
+    fn an_agent_excluded_from_new_scans_keeps_its_retained_sessions() {
+        let db = HistoryDb::open_in_memory().unwrap();
+        db.merge(r(vec![s(120)], "grok"), true).unwrap();
+        let mut live = vec![r(vec![s(50)], "codex")];
+        include_retained_sources(&mut live, &db).unwrap();
+        let merged = merge_history(live, &db, true);
+        let saved = merged
+            .iter()
+            .find(|source| source.id.as_str() == "grok")
+            .unwrap();
+        assert_eq!(saved.sessions.len(), 1);
+        assert_eq!(saved.sessions[0].tokens.input, 120);
+        assert_eq!(saved.coverage.as_ref().unwrap().fresh_sessions, 0);
+    }
 }

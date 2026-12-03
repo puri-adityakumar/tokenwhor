@@ -83,7 +83,7 @@ fn register(tx: Sender<Event>) -> Result<tray_icon::TrayIcon, Box<dyn Error>> {
     let (rgba, width, height) = icon()?;
     let menu = Menu::new();
     let dashboard = MenuItem::new("Open Dashboard", true, None);
-    let quit = MenuItem::new("Quit TokenWhor", true, None);
+    let quit = MenuItem::new("Quit Tokenwhor", true, None);
     menu.append_items(&[&dashboard, &quit])?;
     let dashboard_id = dashboard.id().clone();
     let quit_id = quit.id().clone();
@@ -111,7 +111,7 @@ fn register(tx: Sender<Event>) -> Result<tray_icon::TrayIcon, Box<dyn Error>> {
     }));
     Ok(TrayIconBuilder::new()
         .with_icon(Icon::from_rgba(rgba, width, height)?)
-        .with_tooltip("TokenWhor usage")
+        .with_tooltip("Tokenwhor usage")
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()?)

@@ -2,7 +2,7 @@
 use crate::protocol::*;
 use reqwest::{
     Method,
-    blocking::{Client, Response},
+    blocking::{Client, ClientBuilder, Response},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,7 +16,7 @@ use url::Url;
 const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 const CONFIG_FILE: &str = "cloud-device.json";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CloudConfig {
     pub url: String,
@@ -68,14 +68,40 @@ pub fn save_config(data_dir: &Path, config: &CloudConfig) -> Result<(), String> 
     write_config_atomically(&path, &bytes)
 }
 pub fn remove_config(data_dir: &Path) -> Result<(), String> {
-    let p = config_path(data_dir);
-    if p.exists() {
-        fs::remove_file(p).map_err(|_| "failed to remove cloud configuration".to_string())?
+    match fs::remove_file(config_path(data_dir)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("failed to remove cloud configuration".into()),
     }
-    Ok(())
 }
+pub fn is_configured(dir: &Path) -> bool {
+    config_path(dir).is_file()
+}
+
 fn config_path(p: &Path) -> PathBuf {
     p.join(CONFIG_FILE)
+}
+
+/// Keep a credential change and its cache updates serialized across processes.
+pub fn lock_config(data_dir: &Path) -> Result<fs::File, String> {
+    ensure_private_directory(data_dir)?;
+    let path = data_dir.join("cloud-device.lock");
+    if fs::symlink_metadata(&path).is_ok() {
+        ensure_private_file(&path)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| "could not open cloud config lock")?;
+    file.lock()
+        .map_err(|_| "could not lock cloud configuration")?;
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -183,12 +209,12 @@ fn write_config_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 fn validate_url(raw: &str) -> Result<Url, String> {
     let u = Url::parse(raw).map_err(|_| "invalid cloud URL".to_string())?;
-    let host = u.host_str().unwrap_or("");
-    let local = host == "localhost"
-        || host.ends_with(".localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
+    let local = match u.host() {
+        Some(url::Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
     if u.scheme() != "https" && !(u.scheme() == "http" && local) {
         return Err("cloud URL must use HTTPS (HTTP is allowed only for localhost)".into());
     }
@@ -200,6 +226,52 @@ fn validate_url(raw: &str) -> Result<Url, String> {
         return Err("cloud URL must not contain credentials, query, or fragment".into());
     }
     Ok(u)
+}
+
+fn client_builder(url: &Url, timeout: Duration) -> ClientBuilder {
+    let mut builder = Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if url.scheme() == "http" {
+        // Plaintext is limited to loopback. Do not send it through a system
+        // proxy or let DNS send a localhost name to an external address.
+        builder = builder.no_proxy();
+        if let Some(url::Host::Domain(name)) = url.host() {
+            use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+            builder = builder.resolve_to_addrs(
+                name,
+                &[
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                ],
+            );
+        }
+    }
+    builder
+}
+
+/// Probe readiness without transmitting owner or device credentials.
+pub fn check_server(raw: &str, timeout: Duration) -> Result<(), String> {
+    let url = validate_url(raw)?;
+    let endpoint = format!(
+        "{}{}/health",
+        url.origin().ascii_serialization(),
+        url.path().trim_end_matches('/')
+    );
+    let response = client_builder(&url, timeout)
+        .build()
+        .map_err(|_| "Could not initialize connection check.".to_string())?
+        .get(endpoint)
+        .send()
+        .map_err(|_| "Server unreachable. Check the address or continue locally.".to_string())?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Server health check returned {}.",
+            response.status()
+        ))
+    }
 }
 fn redact_url(s: &str) -> String {
     validate_url(s)
@@ -223,11 +295,7 @@ impl HttpClient {
             let p = format!("{}/", base.path());
             base.set_path(&p)
         }
-        // reqwest's default system proxy handling is intentional; credentials
-        // are sent only to the configured origin and redirects are disabled.
-        let client = Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
+        let client = client_builder(&base, timeout)
             .build()
             .map_err(|_| "failed to initialize HTTP client".to_string())?;
         Ok(Self {
@@ -297,12 +365,25 @@ impl HttpClient {
         Ok(response)
     }
     pub fn pull(&self, cursor: i64) -> Result<PullResponse, String> {
-        self.request(
+        let response: PullResponse = self.request(
             Method::GET,
             "/v1/pull",
             Some(&[("cursor", cursor.to_string()), ("limit", "200".into())]),
             None::<&PushRequest>,
-        )
+        )?;
+        if response.protocol_version != PROTOCOL_VERSION
+            || response.cursor < cursor
+            || response.changes.len() > MAX_BATCH_SIZE
+            || response
+                .changes
+                .first()
+                .is_some_and(|change| change.cursor <= cursor)
+            || response.has_more
+                && response.changes.last().map(|change| change.cursor) != Some(response.cursor)
+        {
+            return Err("invalid cloud pull response".into());
+        }
+        Ok(response)
     }
     pub fn devices(&self) -> Result<DevicesResponse, String> {
         self.request(Method::GET, "/v1/devices", None, None::<&PushRequest>)
@@ -346,9 +427,7 @@ pub fn enroll_installation(
         return Err("owner token is required".into());
     }
     let u = validate_url(url)?;
-    let client = Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
+    let client = client_builder(&u, timeout)
         .build()
         .map_err(|_| "failed to initialize HTTP client".to_string())?;
     let response = client
@@ -365,8 +444,23 @@ pub fn enroll_installation(
         })
         .send()
         .map_err(|_| "enrollment request failed or timed out".to_string())?;
-    decode(response)
+    let enrollment: Enrollment = decode(response)?;
+    validate_enrollment(&enrollment)?;
+    Ok(enrollment)
 }
+
+fn validate_enrollment(enrollment: &Enrollment) -> Result<(), String> {
+    if enrollment.protocol_version != PROTOCOL_VERSION
+        || enrollment.device.revoked
+        || enrollment.device.id.trim().is_empty()
+        || enrollment.token.is_empty()
+        || !enrollment.token.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err("invalid cloud enrollment response".into());
+    }
+    Ok(())
+}
+
 pub fn rename_device(
     url: &str,
     owner_token: &str,
@@ -407,9 +501,7 @@ fn owner_device_request<B: Serialize, T: for<'de> Deserialize<'de>>(
     timeout: Duration,
 ) -> Result<T, String> {
     let u = validate_url(url)?;
-    let client = Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
+    let client = client_builder(&u, timeout)
         .build()
         .map_err(|_| "failed to initialize HTTP client".to_string())?;
     let id = percent_encode(id);
@@ -481,6 +573,7 @@ mod tests {
         assert!(validate_url("https://example.com").is_ok());
         assert!(validate_url("http://127.0.0.1:8080").is_ok());
         assert!(validate_url("http://127.0.0.2:8080").is_ok());
+        assert!(validate_url("http://[::1]:8080").is_ok());
         for s in [
             "http://example.com",
             "https://u:p@example.com",
@@ -495,6 +588,26 @@ mod tests {
             token: "super-secret".into(),
         };
         assert!(!format!("{c:?}").contains("super-secret"));
+    }
+
+    #[test]
+    fn enrollment_accepts_server_assigned_device_ids_and_opaque_tokens() {
+        let mut enrollment = Enrollment {
+            protocol_version: PROTOCOL_VERSION,
+            device: DeviceInfo {
+                id: "installation-a".into(),
+                name: "Laptop".into(),
+                last_sync_at: None,
+                revoked: false,
+            },
+            token: "synthetic-enrollment-token".into(),
+        };
+        assert!(validate_enrollment(&enrollment).is_ok());
+        enrollment.protocol_version += 1;
+        assert!(validate_enrollment(&enrollment).is_err());
+        enrollment.protocol_version = PROTOCOL_VERSION;
+        enrollment.token.push('\n');
+        assert!(validate_enrollment(&enrollment).is_err());
     }
     #[test]
     fn config_is_roundtripped_in_tempdir() {
@@ -573,7 +686,7 @@ mod tests {
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"protocolVersion\":1,\"acknowledged\":[]}").unwrap();
         });
         let config = CloudConfig {
-            url: format!("http://{addr}"),
+            url: format!("http://synthetic-tokenwhor.localhost:{}", addr.port()),
             device_id: "device".into(),
             token: "test-device-token".into(),
         };

@@ -48,7 +48,7 @@ impl Tray for Item {
     }
 
     fn title(&self) -> String {
-        "TokenWhor".into()
+        "Tokenwhor".into()
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
@@ -57,7 +57,7 @@ impl Tray for Item {
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
-            title: "TokenWhor usage".into(),
+            title: "Tokenwhor usage".into(),
             ..ToolTip::default()
         }
     }
@@ -77,7 +77,7 @@ impl Tray for Item {
             }
             .into(),
             StandardItem {
-                label: "Quit TokenWhor".into(),
+                label: "Quit Tokenwhor".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.tx.send(Event::Quit);
                 }),
