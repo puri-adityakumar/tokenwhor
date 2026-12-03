@@ -24,9 +24,10 @@ use tokenwhor_sync::protocol::{
     PullResponse, PushRequest, PushResponse, RemoteChange, RenameRequest, SyncChange,
     UsageSnapshot,
 };
+use tokenwhor_sync::snapshot::{valid_snapshot, valid_snapshot_key};
 use tokio::sync::{Mutex, Notify};
 use tokio_postgres::{
-    Client, NoTls, Transaction,
+    Client, Config, NoTls, Transaction,
     config::{Host, SslMode},
     types::Json as PgJson,
 };
@@ -34,10 +35,39 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_NAME: usize = 80;
-const MAX_KEY: usize = 128;
-const MAX_MODELS: usize = 100;
-const MAX_DAYS: usize = 500;
 const PULL_LIMIT: i64 = 200;
+
+fn database_config(database_url: &str) -> Result<Config, String> {
+    let mut config = database_url
+        .parse::<Config>()
+        .map_err(|_| "DATABASE_URL is invalid".to_string())?;
+    config.connect_timeout(std::time::Duration::from_secs(10));
+    if config.get_ssl_mode() == SslMode::Disable {
+        let hosts = config.get_hosts();
+        let addresses = config.get_hostaddrs();
+        let local = if addresses.is_empty() {
+            !hosts.is_empty()
+                && hosts.iter().all(|host| match host {
+                    Host::Tcp(name) => {
+                        name.eq_ignore_ascii_case("localhost")
+                            || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                    }
+                    #[cfg(unix)]
+                    Host::Unix(_) => true,
+                })
+        } else {
+            // libpq uses hostaddr for the TCP destination when it is present.
+            addresses.iter().all(IpAddr::is_loopback)
+        };
+        if !local {
+            return Err("PostgreSQL TLS cannot be disabled for a non-local host".into());
+        }
+    } else {
+        // The default libpq mode is `prefer`, which can silently downgrade.
+        config.ssl_mode(SslMode::Require);
+    }
+    Ok(config)
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -65,27 +95,10 @@ impl AppState {
         {
             return Err("PUBLIC_SLUG must be 1-80 ASCII letters, digits, or hyphens".into());
         }
-        let mut config = database_url
-            .parse::<tokio_postgres::Config>()
-            .map_err(|_| "DATABASE_URL is invalid".to_string())?;
-        config.connect_timeout(std::time::Duration::from_secs(10));
-        let local_host = !config.get_hosts().is_empty()
-            && config.get_hosts().iter().all(|host| match host {
-                Host::Tcp(name) => matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1"),
-                #[cfg(unix)]
-                Host::Unix(_) => true,
-            });
-        let local_plaintext = local_host && config.get_ssl_mode() == SslMode::Disable;
-        if config.get_ssl_mode() == SslMode::Disable && !local_host {
-            return Err("PostgreSQL TLS cannot be disabled for a non-local host".into());
-        }
-        if !local_plaintext {
-            // The default libpq mode is `prefer`, which can silently downgrade. Require TLS.
-            config.ssl_mode(SslMode::Require);
-        }
+        let config = database_config(database_url)?;
         let connected = Arc::new(AtomicBool::new(true));
         let disconnected = Arc::new(Notify::new());
-        let client = if local_plaintext {
+        let client = if config.get_ssl_mode() == SslMode::Disable {
             let (client, connection) = config
                 .connect(NoTls)
                 .await
@@ -279,62 +292,6 @@ async fn device(headers: &HeaderMap, state: &AppState) -> ApiResult<String> {
 fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= MAX_NAME && name.chars().all(|c| !c.is_control())
 }
-fn valid_tokens(t: TokenBreakdown) -> bool {
-    [t.input, t.output, t.cache_read, t.cache_write, t.reasoning]
-        .into_iter()
-        .try_fold(
-            0i64,
-            |sum, v| if v >= 0 { sum.checked_add(v) } else { None },
-        )
-        .is_some_and(|sum| sum <= 1_000_000_000_000)
-}
-fn valid_snapshot(s: &UsageSnapshot) -> bool {
-    let short =
-        |x: &str, max: usize| !x.is_empty() && x.len() <= max && !x.chars().any(char::is_control);
-    if !short(&s.key, MAX_KEY)
-        || !tokenwhor_core::types::HARNESS_IDS.contains(&s.harness.as_str())
-        || s.harness.as_str().chars().any(char::is_control)
-        || !short(&s.model, 256)
-        || s.started_at < 0
-        || s.last_active_at < s.started_at
-        || !valid_tokens(s.tokens)
-        || s.cost_usd
-            .is_some_and(|v| !v.is_finite() || !(0.0..=1.0e9).contains(&v))
-        || s.models.len() > MAX_MODELS
-        || s.daily.as_ref().is_some_and(|v| v.len() > MAX_DAYS)
-    {
-        return false;
-    }
-    if serde_json::to_vec(s).map_or(true, |bytes| bytes.len() > 256 * 1024) {
-        return false;
-    }
-    for m in &s.models {
-        if !short(&m.model, 256)
-            || m.provider.as_ref().is_some_and(|v| !short(v, 128))
-            || !valid_tokens(m.tokens)
-            || m.cost_usd
-                .is_some_and(|v| !v.is_finite() || !(0.0..=1.0e9).contains(&v))
-            || m.api_calls.is_some_and(|v| v < 0)
-        {
-            return false;
-        }
-    }
-    if let Some(days) = &s.daily {
-        for d in days {
-            if !short(&d.day, 10)
-                || chrono::NaiveDate::parse_from_str(&d.day, "%Y-%m-%d").is_err()
-                || !valid_tokens(d.tokens)
-                || d.cost_usd
-                    .flatten()
-                    .is_some_and(|v| !v.is_finite() || !(0.0..=1.0e9).contains(&v))
-            {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 async fn enroll(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -356,8 +313,8 @@ async fn enroll(
     let mut client = s.pool.lock().await;
     let tx = client.transaction().await.map_err(|_| internal())?;
     lock_account(&tx).await?;
-    tx.execute(
-        "INSERT INTO devices(id,name,token_hash) VALUES($1,$2,$3) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,token_hash=EXCLUDED.token_hash,revoked=false",
+    let row = tx.query_one(
+        "INSERT INTO devices(id,name,token_hash) VALUES($1,$2,$3) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,token_hash=EXCLUDED.token_hash,revoked=false RETURNING last_sync_at",
         &[&id, &req.name, &hash(token.as_bytes())],
     )
     .await
@@ -369,7 +326,7 @@ async fn enroll(
         device: DeviceInfo {
             id,
             name: req.name,
-            last_sync_at: None,
+            last_sync_at: row.get(0),
             revoked: false,
         },
         token,
@@ -390,9 +347,7 @@ async fn push(
     let mut seen = std::collections::HashSet::new();
     for c in &req.changes {
         if c.revision <= 0
-            || c.key.is_empty()
-            || c.key.len() > MAX_KEY
-            || c.key.chars().any(char::is_control)
+            || !valid_snapshot_key(&c.key)
             || c.snapshot
                 .as_ref()
                 .is_some_and(|v| !valid_snapshot(v) || v.key != c.key)
@@ -408,36 +363,27 @@ async fn push(
     active_device_tx(&tx, &did, &headers).await?;
     let mut acks = Vec::with_capacity(req.changes.len());
     for change in req.changes {
+        let payload = change.snapshot.as_ref().map(PgJson);
         let old = tx
             .query_opt(
-                "SELECT revision,snapshot FROM session_state WHERE device_id=$1 AND key=$2",
-                &[&did, &change.key],
+                "SELECT revision, snapshot IS NOT DISTINCT FROM $3::jsonb
+                 FROM session_state WHERE device_id=$1 AND key=$2",
+                &[&did, &change.key, &payload],
             )
             .await
             .map_err(|_| internal())?
-            .map(|row| (row.get::<_, i64>(0), row.get::<_, Option<Value>>(1)));
+            .map(|row| (row.get::<_, i64>(0), row.get::<_, bool>(1)));
         match old {
-            Some((rev, _payload)) if change.revision < rev => {}
-            Some((rev, payload)) if change.revision == rev => {
-                let incoming = change
-                    .snapshot
-                    .as_ref()
-                    .map(|v| serde_json::to_value(v).unwrap_or(Value::Null));
-                if payload != incoming {
+            Some((rev, _)) if change.revision < rev => {}
+            Some((rev, same_payload)) if change.revision == rev => {
+                if !same_payload {
                     return Err(conflict());
                 }
             }
             _ => {
-                let payload = change
-                    .snapshot
-                    .as_ref()
-                    .map(serde_json::to_value)
-                    .transpose()
-                    .map_err(|_| bad())?;
-                let json_payload = payload.clone().map(PgJson);
-                tx.execute("INSERT INTO session_state(device_id,key,revision,snapshot) VALUES($1,$2,$3,$4) ON CONFLICT(device_id,key) DO UPDATE SET revision=EXCLUDED.revision,snapshot=EXCLUDED.snapshot",&[&did,&change.key,&change.revision,&json_payload]).await.map_err(|_|internal())?;
+                tx.execute("INSERT INTO session_state(device_id,key,revision,snapshot) VALUES($1,$2,$3,$4) ON CONFLICT(device_id,key) DO UPDATE SET revision=EXCLUDED.revision,snapshot=EXCLUDED.snapshot",&[&did,&change.key,&change.revision,&payload]).await.map_err(|_|internal())?;
                 let cursor = bump_cursor(&tx).await?;
-                tx.execute("INSERT INTO change_log(cursor,device_id,key,revision,snapshot) VALUES($1,$2,$3,$4,$5)",&[&cursor,&did,&change.key,&change.revision,&json_payload]).await.map_err(|_|internal())?;
+                tx.execute("INSERT INTO change_log(cursor,device_id,key,revision,snapshot) VALUES($1,$2,$3,$4,$5)",&[&cursor,&did,&change.key,&change.revision,&payload]).await.map_err(|_|internal())?;
             }
         }
         acks.push(ChangeAck {
@@ -850,6 +796,24 @@ pub async fn serve_from_env() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_plaintext_checks_the_effective_tcp_address() {
+        assert!(database_config("host=localhost hostaddr=192.0.2.1 sslmode=disable").is_err());
+        assert!(database_config("hostaddr=127.0.0.1,192.0.2.1 sslmode=disable").is_err());
+        assert_eq!(
+            database_config("hostaddr=127.0.0.2,::1 sslmode=disable")
+                .unwrap()
+                .get_ssl_mode(),
+            SslMode::Disable
+        );
+        assert_eq!(
+            database_config("host=database.example sslmode=prefer")
+                .unwrap()
+                .get_ssl_mode(),
+            SslMode::Require
+        );
+    }
     #[test]
     fn token_hash_is_stable_and_not_the_token() {
         let token = "a-long-test-token-that-is-not-a-secret";
@@ -857,22 +821,6 @@ mod tests {
         assert_ne!(hash(token.as_bytes()), token.as_bytes());
     }
 
-    #[test]
-    fn token_limits_reject_overflow_and_extreme_snapshots() {
-        assert!(!valid_tokens(TokenBreakdown {
-            input: 5_000_000_000_000_000_000,
-            output: 5_000_000_000_000_000_000,
-            ..Default::default()
-        }));
-        assert!(!valid_tokens(TokenBreakdown {
-            input: -1,
-            ..Default::default()
-        }));
-        assert!(valid_tokens(TokenBreakdown {
-            input: 10_000_000,
-            ..Default::default()
-        }));
-    }
     #[test]
     fn names_and_svg_text_are_bounded_and_escaped() {
         assert!(valid_name("Laptop"));

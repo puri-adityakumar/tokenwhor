@@ -258,22 +258,7 @@ impl HistoryDb {
     /// Rebind cached history/outbox when the configured server origin changes.
     /// Credentials are never stored here, only the non-secret association.
     pub fn bind_cloud(&self, url: &str, device_id: &str) -> Result<()> {
-        let binding = serde_json::to_string(&(url.trim_end_matches('/'), device_id))?;
-        let previous: Option<String> = {
-            use rusqlite::OptionalExtension;
-            self.conn
-                .query_row(
-                    "select value from sync_meta where key='cloud_binding'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?
-        };
-        if previous.as_deref() != Some(&binding) {
-            self.reset_cloud_cache()?;
-            self.conn.execute("insert into sync_meta(key,value) values('cloud_binding',?1) on conflict(key) do update set value=excluded.value", [&binding])?;
-        }
-        Ok(())
+        sync_store::bind_cloud(&self.conn, url, device_id)
     }
 
     pub fn last_cloud_sync(&self) -> Result<Option<i64>> {

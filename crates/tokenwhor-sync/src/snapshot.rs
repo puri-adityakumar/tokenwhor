@@ -2,7 +2,7 @@
 use crate::protocol::{UsageModel, UsageSnapshot};
 use chrono::NaiveDate;
 use sha2::{Digest, Sha256};
-use tokenwhor_core::types::{ModelUsage, SessionUsage};
+use tokenwhor_core::types::{ModelUsage, SessionUsage, TokenBreakdown};
 
 /// Convert a locally retained session to a wire-safe snapshot. Names, paths,
 /// account references and cumulative reported figures are intentionally omitted.
@@ -136,11 +136,94 @@ fn safe_label(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
 }
 
+const MAX_KEY_BYTES: usize = 128;
+const MAX_SNAPSHOT_MODELS: usize = 100;
+const MAX_SNAPSHOT_DAYS: usize = 500;
+
+pub fn valid_snapshot_key(key: &str) -> bool {
+    !key.trim().is_empty() && key.len() <= MAX_KEY_BYTES && !key.chars().any(char::is_control)
+}
+
+fn valid_tokens(t: TokenBreakdown) -> bool {
+    [t.input, t.output, t.cache_read, t.cache_write, t.reasoning]
+        .into_iter()
+        .try_fold(
+            0i64,
+            |sum, v| if v >= 0 { sum.checked_add(v) } else { None },
+        )
+        .is_some_and(|sum| sum <= 1_000_000_000_000)
+}
+/// Check the v1 wire limits before a snapshot is stored or aggregated.
+pub fn valid_snapshot(s: &UsageSnapshot) -> bool {
+    let short =
+        |x: &str, max: usize| !x.is_empty() && x.len() <= max && !x.chars().any(char::is_control);
+    if !valid_snapshot_key(&s.key)
+        || !tokenwhor_core::types::HARNESS_IDS.contains(&s.harness.as_str())
+        || s.harness.as_str().chars().any(char::is_control)
+        || !short(&s.model, 256)
+        || s.started_at < 0
+        || s.last_active_at < s.started_at
+        || !valid_tokens(s.tokens)
+        || s.cost_usd
+            .is_some_and(|v| !v.is_finite() || !(0.0..=1.0e9).contains(&v))
+        || s.models.len() > MAX_SNAPSHOT_MODELS
+        || s.daily
+            .as_ref()
+            .is_some_and(|v| v.len() > MAX_SNAPSHOT_DAYS)
+    {
+        return false;
+    }
+    if serde_json::to_vec(s).map_or(true, |bytes| bytes.len() > 256 * 1024) {
+        return false;
+    }
+    for m in &s.models {
+        if !short(&m.model, 256)
+            || m.provider.as_ref().is_some_and(|v| !short(v, 128))
+            || !valid_tokens(m.tokens)
+            || m.cost_usd
+                .is_some_and(|v| !v.is_finite() || !(0.0..=1.0e9).contains(&v))
+            || m.api_calls.is_some_and(|v| v < 0)
+        {
+            return false;
+        }
+    }
+    if let Some(days) = &s.daily {
+        for d in days {
+            if !short(&d.day, 10)
+                || chrono::NaiveDate::parse_from_str(&d.day, "%Y-%m-%d").is_err()
+                || !valid_tokens(d.tokens)
+                || d.cost_usd
+                    .flatten()
+                    .is_some_and(|v| !v.is_finite() || !(0.0..=1.0e9).contains(&v))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokenwhor_core::types::{AccountRef, AccountSource};
-    use tokenwhor_core::types::{CostSource, HarnessId, TokenBreakdown};
+    use tokenwhor_core::types::{CostSource, HarnessId};
+    #[test]
+    fn token_limits_reject_overflow_and_extreme_snapshots() {
+        assert!(!valid_tokens(TokenBreakdown {
+            input: 5_000_000_000_000_000_000,
+            output: 5_000_000_000_000_000_000,
+            ..Default::default()
+        }));
+        assert!(!valid_tokens(TokenBreakdown {
+            input: -1,
+            ..Default::default()
+        }));
+        assert!(valid_tokens(TokenBreakdown {
+            input: 10_000_000,
+            ..Default::default()
+        }));
+    }
     #[test]
     fn credential_shaped_model_and_provider_labels_are_private() {
         assert_eq!(sanitized_model("sk-example-only"), "unknown");

@@ -107,22 +107,24 @@ async fn postgres_v1_auth_revision_pull_and_revoke_contract() {
             cache_write: 0,
             reasoning: 0,
         },
-        cost_usd: Some(0.01),
+        cost_usd: Some(1e-7),
         cost_source: CostSource::Reported,
         models: vec![],
         daily: None,
         day_basis: None,
     };
     let change = json!({"key":snapshot.key,"revision":1,"snapshot":snapshot});
-    let (status, _) = call(
-        &app,
-        "POST",
-        "/v1/push",
-        Some(&enrollment.token),
-        Some(json!({"protocolVersion":1,"changes":[change]})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    for _ in 0..2 {
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/push",
+            Some(&enrollment.token),
+            Some(json!({"protocolVersion":1,"changes":[change]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
 
     let changed_same_revision = json!({"key":format!("integration-{}",enrollment.device.id),"revision":1,"snapshot":{
         "key":format!("integration-{}",enrollment.device.id),"harness":"codex","model":"test-model","modelBasis":null,
