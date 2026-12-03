@@ -41,16 +41,22 @@ pub fn pad_right(s: &str, w: usize) -> String {
     out
 }
 
-/// last path component, or ~ for home (TS `shortPath`, lib/paths.ts:9)
+/// Abbreviate a path inside the user's home directory for display.
 pub fn short_path(p: &str) -> String {
-    if p.is_empty() {
-        return String::new();
-    }
-    let home = std::env::var("HOME").unwrap_or_default();
-    if !home.is_empty() && p.starts_with(&home) {
-        format!("~{}", &p[home.len()..])
-    } else {
-        p.to_string()
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(std::env::home_dir);
+    let Some(home) = home.filter(|path| !path.as_os_str().is_empty()) else {
+        return p.to_owned();
+    };
+    match std::path::Path::new(p).strip_prefix(home) {
+        Ok(relative) if relative.as_os_str().is_empty() => "~".into(),
+        Ok(relative) => std::path::Path::new("~")
+            .join(relative)
+            .display()
+            .to_string(),
+        Err(_) => p.to_owned(),
     }
 }
 
@@ -532,10 +538,25 @@ mod tests {
 
     #[test]
     fn short_path_tildes_the_home_directory() {
-        // HOME is the real env var on this machine; the tilde form is the contract
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/x".into());
-        assert_eq!(short_path(&format!("{home}/projects/w"),), "~/projects/w");
-        assert_eq!(short_path("/usr/local"), "/usr/local");
+        use std::path::{Path, PathBuf};
+        let home = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(std::env::home_dir)
+            .expect("platform home directory");
+        let relative = Path::new("projects").join("w");
+        assert_eq!(short_path(&home.to_string_lossy()), "~");
+        assert_eq!(
+            short_path(&home.join(&relative).to_string_lossy()),
+            Path::new("~").join(relative).to_string_lossy()
+        );
+        if let Some(name) = home.file_name() {
+            let sibling = home.with_file_name(format!("{}-other", name.to_string_lossy()));
+            assert_eq!(
+                short_path(&sibling.to_string_lossy()),
+                sibling.to_string_lossy()
+            );
+        }
         assert_eq!(short_path(""), "");
     }
 
