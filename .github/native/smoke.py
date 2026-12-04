@@ -22,8 +22,11 @@ import pyte
 from PIL import Image, ImageChops, ImageGrab, ImageOps, ImageStat
 
 WINDOWS = sys.platform == "win32"
-# Windows release text needs a larger OCR input at the hosted desktop DPI.
-OCR_SCALE = 3 if WINDOWS else 2
+# Scale, shadow lift, and Tesseract page segmentation. Use sparse text (11)
+# for dashboards and retry Windows' small text and dense widgets at 3x.
+OCR_PROFILES = [(2, False, "11")]
+if WINDOWS:
+    OCR_PROFILES.extend([(3, True, "11"), (3, False, "6")])
 SOURCES = ["--offline", "--no-history", "--sources=claude,qwen"]
 TIMEOUT = 45
 
@@ -331,7 +334,7 @@ def normalized(text):
     return re.sub(r"[^a-z0-9]", "", text.casefold())
 
 
-def read_screen(rect, path, lift_shadows, page_mode):
+def read_screen(rect, path, scale, lift_shadows, page_mode):
     image = ImageGrab.grab(bbox=rect, all_screens=WINDOWS)
     image.save(path)
     gray = ImageOps.grayscale(image)
@@ -343,7 +346,7 @@ def read_screen(rect, path, lift_shadows, page_mode):
     gray = ImageOps.autocontrast(gray)
     with tempfile.TemporaryDirectory(prefix="tokenwhor-ocr-") as temp:
         input_file = Path(temp) / "ocr.png"
-        gray.resize((gray.width * OCR_SCALE, gray.height * OCR_SCALE), Image.Resampling.LANCZOS).save(input_file)
+        gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS).save(input_file)
         output = run(["tesseract", input_file, "stdout", "-l", "eng", "--psm", page_mode, "tsv"], check=True)
     lines = {}
     for row in csv.DictReader(output.stdout.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE):
@@ -356,16 +359,15 @@ def read_screen(rect, path, lift_shadows, page_mode):
 def check_frame(desktop, process, title, label, evidence, *markers, click=None):
     path = evidence / f"{label}.png"
     missing = set(markers)
-    # Sparse-text mode (11) can omit an entire widget heading on Windows.
-    # Retry at native contrast and then read the window as one text block (6).
-    profiles = cycle(((True, "11"), (False, "11"), (False, "6")) if WINDOWS else ((False, "11"),))
+    profiles = cycle(OCR_PROFILES)
 
     def capture():
         nonlocal missing
         rect = desktop.window(process, title)
         if rect is None:
             return None
-        lines = list(read_screen(rect, path, *next(profiles)))
+        scale, lift_shadows, page_mode = next(profiles)
+        lines = list(read_screen(rect, path, scale, lift_shadows, page_mode))
         text = "\n".join(" ".join(row["text"] for row in line) for line in lines)
         path.with_suffix(".txt").write_text(text + "\n", encoding="utf-8")
         missing = {marker for marker in markers if normalized(marker) not in normalized(text)}
@@ -385,8 +387,8 @@ def check_frame(desktop, process, title, label, evidence, *markers, click=None):
                     if phrase == normalized(click):
                         left, top, width, height = (int(words[0][key]) for key in
                                                     ("left", "top", "width", "height"))
-                        return (rect[0] + (2 * left + width) // (2 * OCR_SCALE),
-                                rect[1] + (2 * top + height) // (2 * OCR_SCALE))
+                        return (rect[0] + (2 * left + width) // (2 * scale),
+                                rect[1] + (2 * top + height) // (2 * scale))
         return None
 
     try:
