@@ -222,11 +222,16 @@ class Desktop:
 
     def window_by_pid(self, pid, title):
         if WINDOWS:
+            from win32gui import ClientToScreen, GetClientRect
+
             for window in self.win32.windows(process=pid, visible_only=True):
                 if window.window_text() == title:
-                    rect = window.rectangle()
+                    # GetWindowRect includes invisible resize borders where a
+                    # screenshot picks up text from the desktop behind the app.
+                    left, top, right, bottom = GetClientRect(window.handle)
                     self.input_window = window
-                    return rect.left, rect.top, rect.right, rect.bottom
+                    return (*ClientToScreen(window.handle, (left, top)),
+                            *ClientToScreen(window.handle, (right, bottom)))
             return None
 
         result = run(["xdotool", "search", "--onlyvisible", "--all", "--pid", str(pid),
@@ -314,12 +319,12 @@ def normalized(text):
     return re.sub(r"[^a-z0-9]", "", text.casefold())
 
 
-def read_screen(rect, path):
+def read_screen(rect, path, lift_shadows):
     image = ImageGrab.grab(bbox=rect, all_screens=WINDOWS)
     image.save(path)
     gray = ImageOps.grayscale(image)
     if ImageStat.Stat(gray).median[0] < 128:
-        if WINDOWS:
+        if lift_shadows:
             # Lift dark antialiased strokes so OCR can read the chart captions.
             gray = gray.point(lambda value: round(255 * (value / 255) ** 0.5))
         gray = ImageOps.invert(gray)
@@ -339,13 +344,17 @@ def read_screen(rect, path):
 def check_frame(desktop, process, title, label, evidence, *markers, click=None):
     path = evidence / f"{label}.png"
     missing = set(markers)
+    lift_shadows = WINDOWS
 
     def capture():
-        nonlocal missing
+        nonlocal missing, lift_shadows
         rect = desktop.window(process, title)
         if rect is None:
             return None
-        lines = list(read_screen(rect, path))
+        lines = list(read_screen(rect, path, lift_shadows))
+        # Dim captions benefit from brightening, while small labels sometimes
+        # read better with their original contrast on the next capture.
+        lift_shadows = WINDOWS and not lift_shadows
         text = "\n".join(" ".join(row["text"] for row in line) for line in lines)
         path.with_suffix(".txt").write_text(text + "\n", encoding="utf-8")
         missing = {marker for marker in markers if normalized(marker) not in normalized(text)}
@@ -355,6 +364,10 @@ def check_frame(desktop, process, title, label, evidence, *markers, click=None):
             return True
         for line in lines:
             for start in range(len(line)):
+                # OCR can read the button border as a separate "|" word. Only
+                # click a word that contributes text to the matched label.
+                if not normalized(line[start]["text"]):
+                    continue
                 for end in range(start + 1, len(line) + 1):
                     words = line[start:end]
                     phrase = normalized(" ".join(word["text"] for word in words))
