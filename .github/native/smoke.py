@@ -319,6 +319,9 @@ def read_screen(rect, path):
     image.save(path)
     gray = ImageOps.grayscale(image)
     if ImageStat.Stat(gray).median[0] < 128:
+        if WINDOWS:
+            # Lift dark antialiased strokes so OCR can read the chart captions.
+            gray = gray.point(lambda value: round(255 * (value / 255) ** 0.5))
         gray = ImageOps.invert(gray)
     gray = ImageOps.autocontrast(gray)
     with tempfile.TemporaryDirectory(prefix="tokenwhor-ocr-") as temp:
@@ -326,7 +329,7 @@ def read_screen(rect, path):
         gray.resize((gray.width * OCR_SCALE, gray.height * OCR_SCALE), Image.Resampling.LANCZOS).save(input_file)
         output = run(["tesseract", input_file, "stdout", "-l", "eng", "--psm", "11", "tsv"], check=True)
     lines = {}
-    for row in csv.DictReader(output.stdout.splitlines(), delimiter="\t"):
+    for row in csv.DictReader(output.stdout.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE):
         if row.get("level") == "5" and row["text"].strip():
             key = tuple(row[item] for item in ("block_num", "par_num", "line_num"))
             lines.setdefault(key, []).append(row)
