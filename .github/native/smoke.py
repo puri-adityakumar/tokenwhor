@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from itertools import cycle
 from pathlib import Path
 
 import psutil
@@ -330,7 +331,7 @@ def normalized(text):
     return re.sub(r"[^a-z0-9]", "", text.casefold())
 
 
-def read_screen(rect, path, lift_shadows):
+def read_screen(rect, path, lift_shadows, page_mode):
     image = ImageGrab.grab(bbox=rect, all_screens=WINDOWS)
     image.save(path)
     gray = ImageOps.grayscale(image)
@@ -343,7 +344,7 @@ def read_screen(rect, path, lift_shadows):
     with tempfile.TemporaryDirectory(prefix="tokenwhor-ocr-") as temp:
         input_file = Path(temp) / "ocr.png"
         gray.resize((gray.width * OCR_SCALE, gray.height * OCR_SCALE), Image.Resampling.LANCZOS).save(input_file)
-        output = run(["tesseract", input_file, "stdout", "-l", "eng", "--psm", "11", "tsv"], check=True)
+        output = run(["tesseract", input_file, "stdout", "-l", "eng", "--psm", page_mode, "tsv"], check=True)
     lines = {}
     for row in csv.DictReader(output.stdout.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE):
         if row.get("level") == "5" and row["text"].strip():
@@ -355,17 +356,16 @@ def read_screen(rect, path, lift_shadows):
 def check_frame(desktop, process, title, label, evidence, *markers, click=None):
     path = evidence / f"{label}.png"
     missing = set(markers)
-    lift_shadows = WINDOWS
+    # Sparse-text mode (11) can omit an entire widget heading on Windows.
+    # Retry at native contrast and then read the window as one text block (6).
+    profiles = cycle(((True, "11"), (False, "11"), (False, "6")) if WINDOWS else ((False, "11"),))
 
     def capture():
-        nonlocal missing, lift_shadows
+        nonlocal missing
         rect = desktop.window(process, title)
         if rect is None:
             return None
-        lines = list(read_screen(rect, path, lift_shadows))
-        # Dim captions benefit from brightening, while small labels sometimes
-        # read better with their original contrast on the next capture.
-        lift_shadows = WINDOWS and not lift_shadows
+        lines = list(read_screen(rect, path, *next(profiles)))
         text = "\n".join(" ".join(row["text"] for row in line) for line in lines)
         path.with_suffix(".txt").write_text(text + "\n", encoding="utf-8")
         missing = {marker for marker in markers if normalized(marker) not in normalized(text)}
