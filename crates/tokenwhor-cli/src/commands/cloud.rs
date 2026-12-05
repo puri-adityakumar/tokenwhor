@@ -2,8 +2,8 @@
 use std::path::Path;
 
 use crate::commands::device_name;
-use tokenwhor_app::sync::REQUEST_TIMEOUT;
-pub use tokenwhor_app::sync::sync_cloud;
+use tokenwhor_app::sync::CLI_REQUEST_TIMEOUT as REQUEST_TIMEOUT;
+pub use tokenwhor_app::sync::sync_cloud_cli;
 use tokenwhor_store::{HistoryDb, data_dir, history_db_path};
 use tokenwhor_sync::client::{self, HttpClient};
 

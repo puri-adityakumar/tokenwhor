@@ -671,37 +671,85 @@ async fn push(
     }
     let mut lease = s.acquire_db().await?;
     let tx = lease.transaction().await?;
-    lock_account(&tx).await?;
+    let mut cursor = lock_account(&tx).await?;
     let did = active_device_tx(&tx, &token_hash).await?;
     let mut acks = Vec::with_capacity(req.changes.len());
-    for change in req.changes {
-        let payload = change.snapshot.as_ref().map(PgJson);
-        let old = tx
-            .query_opt(
-                "SELECT revision, snapshot IS NOT DISTINCT FROM $3::jsonb
-                 FROM session_state WHERE device_id=$1 AND key=$2",
-                &[&did, &change.key, &payload],
+    if !req.changes.is_empty() {
+        let all_keys: Vec<&str> = req.changes.iter().map(|c| c.key.as_str()).collect();
+        let all_snaps: Vec<Option<PgJson<&UsageSnapshot>>> = req
+            .changes
+            .iter()
+            .map(|c| c.snapshot.as_ref().map(PgJson))
+            .collect();
+        let existing_rows = tx
+            .query(
+                "SELECT s.key, s.revision, (s.snapshot IS NOT DISTINCT FROM i.snapshot)
+                 FROM UNNEST($2::text[], $3::jsonb[]) AS i(key, snapshot)
+                 JOIN session_state s ON s.device_id = $1 AND s.key = i.key",
+                &[&did, &all_keys, &all_snaps],
             )
             .await
-            .map_err(|_| internal())?
-            .map(|row| (row.get::<_, i64>(0), row.get::<_, bool>(1)));
-        match old {
-            Some((rev, _)) if change.revision < rev => {}
-            Some((rev, same_payload)) if change.revision == rev => {
-                if !same_payload {
-                    return Err(conflict());
+            .map_err(|_| internal())?;
+        let mut existing = std::collections::HashMap::with_capacity(existing_rows.len());
+        for row in existing_rows {
+            existing.insert(
+                row.get::<_, String>(0),
+                (row.get::<_, i64>(1), row.get::<_, bool>(2)),
+            );
+        }
+
+        let mut write_cursors = Vec::new();
+        let mut write_keys: Vec<&str> = Vec::new();
+        let mut write_revs = Vec::new();
+        let mut write_snaps: Vec<Option<PgJson<&UsageSnapshot>>> = Vec::new();
+        for change in &req.changes {
+            match existing.get(&change.key).copied() {
+                Some((rev, _)) if change.revision < rev => {}
+                Some((rev, same_payload)) if change.revision == rev => {
+                    if !same_payload {
+                        return Err(conflict());
+                    }
+                }
+                _ => {
+                    cursor = cursor.checked_add(1).ok_or_else(internal)?;
+                    write_cursors.push(cursor);
+                    write_keys.push(change.key.as_str());
+                    write_revs.push(change.revision);
+                    write_snaps.push(change.snapshot.as_ref().map(PgJson));
                 }
             }
-            _ => {
-                tx.execute("INSERT INTO session_state(device_id,key,revision,snapshot) VALUES($1,$2,$3,$4) ON CONFLICT(device_id,key) DO UPDATE SET revision=EXCLUDED.revision,snapshot=EXCLUDED.snapshot",&[&did,&change.key,&change.revision,&payload]).await.map_err(|_|internal())?;
-                let cursor = bump_cursor(&tx).await?;
-                tx.execute("INSERT INTO change_log(cursor,device_id,key,revision,snapshot) VALUES($1,$2,$3,$4,$5)",&[&cursor,&did,&change.key,&change.revision,&payload]).await.map_err(|_|internal())?;
-            }
+            acks.push(ChangeAck {
+                key: change.key.clone(),
+                revision: change.revision,
+            });
         }
-        acks.push(ChangeAck {
-            key: change.key,
-            revision: change.revision,
-        });
+
+        if !write_keys.is_empty() {
+            tx.execute(
+                "INSERT INTO session_state(device_id, key, revision, snapshot)
+                 SELECT $1, k, r, s
+                 FROM UNNEST($2::text[], $3::bigint[], $4::jsonb[]) AS t(k, r, s)
+                 ON CONFLICT(device_id, key)
+                 DO UPDATE SET revision = EXCLUDED.revision, snapshot = EXCLUDED.snapshot",
+                &[&did, &write_keys, &write_revs, &write_snaps],
+            )
+            .await
+            .map_err(|_| internal())?;
+            tx.execute(
+                "INSERT INTO change_log(cursor, device_id, key, revision, snapshot)
+                 SELECT c, $1, k, r, s
+                 FROM UNNEST($2::bigint[], $3::text[], $4::bigint[], $5::jsonb[]) AS t(c, k, r, s)",
+                &[&did, &write_cursors, &write_keys, &write_revs, &write_snaps],
+            )
+            .await
+            .map_err(|_| internal())?;
+            tx.execute(
+                "UPDATE account_state SET cursor = $1 WHERE id = true",
+                &[&cursor],
+            )
+            .await
+            .map_err(|_| internal())?;
+        }
     }
     tx.execute(
         "UPDATE devices SET last_sync_at=$2 WHERE id=$1",
@@ -754,16 +802,11 @@ async fn pull(
     }
     let mut lease = s.acquire_db().await?;
     let tx = lease.transaction().await?;
-    lock_account(&tx).await?;
+    let global = lock_account(&tx).await?;
     let _did = active_device_tx(&tx, &token_hash).await?;
     let rows = tx.query("SELECT cursor,device_id,key,revision,snapshot FROM change_log WHERE cursor>$1 ORDER BY cursor LIMIT $2",&[&q.cursor,&(limit+1)]).await.map_err(|_|internal())?.into_iter().map(|r|(r.get::<_,i64>(0),r.get::<_,String>(1),r.get::<_,String>(2),r.get::<_,i64>(3),r.get::<_,Option<Value>>(4))).collect::<Vec<_>>();
     let has_more = rows.len() > limit as usize;
     let rows = rows.into_iter().take(limit as usize).collect::<Vec<_>>();
-    let global: i64 = tx
-        .query_one("SELECT cursor FROM account_state WHERE id=true", &[])
-        .await
-        .map_err(|_| internal())?
-        .get(0);
     let devices = tx
         .query(
             "SELECT id,name,last_sync_at,revoked FROM devices ORDER BY id",
@@ -921,31 +964,24 @@ async fn account_status(
     let tx = lease.transaction().await?;
     let cursor = lock_account(&tx).await?;
     authorize_reader_tx(&tx, &token_hash, &s).await?;
-    let dev_row = tx
+    let row = tx
         .query_one(
-            "SELECT COUNT(*) FILTER (WHERE NOT revoked),
-                    COUNT(*) FILTER (WHERE revoked),
-                    MAX(last_sync_at)
-             FROM devices",
+            "SELECT
+                 (SELECT COUNT(*) FROM devices WHERE NOT revoked),
+                 (SELECT COUNT(*) FROM devices WHERE revoked),
+                 (SELECT MAX(last_sync_at) FROM devices),
+                 (SELECT COUNT(*) FROM session_state WHERE snapshot IS NOT NULL)",
             &[],
         )
         .await
         .map_err(|_| internal())?;
-    let total_sessions: i64 = tx
-        .query_one(
-            "SELECT COUNT(*) FROM session_state WHERE snapshot IS NOT NULL",
-            &[],
-        )
-        .await
-        .map_err(|_| internal())?
-        .get(0);
     tx.commit().await.map_err(|_| internal())?;
     Ok(Json(AccountStatusResponse {
         protocol_version: PROTOCOL_VERSION,
-        active_devices: dev_row.get(0),
-        revoked_devices: dev_row.get(1),
-        total_sessions,
-        last_sync_at: dev_row.get(2),
+        active_devices: row.get(0),
+        revoked_devices: row.get(1),
+        total_sessions: row.get(3),
+        last_sync_at: row.get(2),
         cursor,
     }))
 }

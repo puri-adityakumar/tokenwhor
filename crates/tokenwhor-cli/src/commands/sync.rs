@@ -59,7 +59,7 @@ pub fn run_sync(rest: &[String]) -> i32 {
     if !crate::load::offline_requested(rest.iter().any(|arg| arg == "--offline")) {
         match db.configured_cloud(&data_dir()) {
             Ok(Some(cloud)) => {
-                if let Err(err) = super::cloud::sync_cloud(&cloud) {
+                if let Err(err) = super::cloud::sync_cloud_cli(&cloud) {
                     eprintln!("tokenwhor: local history saved; cloud sync is pending: {err}");
                     return 1;
                 }

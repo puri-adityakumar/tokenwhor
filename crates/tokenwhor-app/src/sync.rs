@@ -11,9 +11,11 @@ use tokenwhor_sync::{
     protocol::{DeviceInfo, MAX_BATCH_SIZE, PROTOCOL_VERSION, PushRequest},
 };
 
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CLI_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SYNC_BUSY: &str = "Another sync or enrollment is in progress.";
-const STARTUP_BUDGET: Duration = Duration::from_secs(8);
+const STARTUP_BUDGET: Duration = Duration::from_secs(15);
+const CLI_SYNC_BUDGET: Duration = Duration::from_secs(120);
 pub(crate) const SYNC_PENDING: &str = "Sync is in progress. Refresh to continue.";
 
 /// The enrollment worker holds the installation lock through allocation,
@@ -43,6 +45,26 @@ pub(crate) fn enroll_locked<'db>(
     owner_token: &str,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<(BoundCloud<'db>, DeviceInfo), String> {
+    enroll_locked_with(
+        data_dir,
+        db,
+        url,
+        name,
+        owner_token,
+        REQUEST_TIMEOUT,
+        is_cancelled,
+    )
+}
+
+fn enroll_locked_with<'db>(
+    data_dir: &Path,
+    db: &'db HistoryDb,
+    url: &str,
+    name: &str,
+    owner_token: &str,
+    request_timeout: Duration,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(BoundCloud<'db>, DeviceInfo), String> {
     let check_cancelled = || {
         if is_cancelled() {
             Err("enrollment cancelled")
@@ -66,7 +88,7 @@ pub(crate) fn enroll_locked<'db>(
             name,
             &id,
             attempt,
-            REQUEST_TIMEOUT,
+            request_timeout,
         );
         check_cancelled()?;
         match result.map_err(|error| format!("enrollment failed: {error}"))? {
@@ -92,15 +114,26 @@ pub(crate) fn enroll_locked<'db>(
     Ok((cloud, enrollment.device))
 }
 
-/// Shared bounded push/pull operation used by enrollment, explicit sync and
-/// viewer startup. Pending local changes remain queued after network errors.
+/// Shared bounded push/pull operation used by viewer startup and background
+/// refresh. Pending local changes remain queued after network errors.
 pub fn sync_cloud(cloud: &BoundCloud<'_>) -> Result<(), String> {
     let _guard = client::try_lock_config(cloud.config_directory())?.ok_or(SYNC_BUSY)?;
-    sync_locked_cloud(cloud)
+    sync_locked_cloud_with(cloud, REQUEST_TIMEOUT, STARTUP_BUDGET)
 }
 
-fn sync_locked_cloud(cloud: &BoundCloud<'_>) -> Result<(), String> {
-    let deadline = Instant::now() + STARTUP_BUDGET;
+/// Generously budgeted push/pull for explicit CLI `sync` runs, allowing full
+/// initial uploads and cold serverless wakeups to complete in one command.
+pub fn sync_cloud_cli(cloud: &BoundCloud<'_>) -> Result<(), String> {
+    let _guard = client::try_lock_config(cloud.config_directory())?.ok_or(SYNC_BUSY)?;
+    sync_locked_cloud_with(cloud, CLI_REQUEST_TIMEOUT, CLI_SYNC_BUDGET)
+}
+
+fn sync_locked_cloud_with(
+    cloud: &BoundCloud<'_>,
+    request_timeout: Duration,
+    budget: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + budget;
     cloud.stage_sync().map_err(|e| e.to_string())?;
     while Instant::now() < deadline {
         let mut changes = cloud
@@ -124,7 +157,7 @@ fn sync_locked_cloud(cloud: &BoundCloud<'_>) -> Result<(), String> {
         }
         let client = HttpClient::new(
             cloud.config(),
-            REQUEST_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
+            request_timeout.min(deadline.saturating_duration_since(Instant::now())),
         )?;
         let response = client.push(&PushRequest {
             protocol_version: PROTOCOL_VERSION,
@@ -138,7 +171,7 @@ fn sync_locked_cloud(cloud: &BoundCloud<'_>) -> Result<(), String> {
     while Instant::now() < deadline {
         let client = HttpClient::new(
             cloud.config(),
-            REQUEST_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
+            request_timeout.min(deadline.saturating_duration_since(Instant::now())),
         )?;
         let response = client.pull(cloud.pull_cursor().map_err(|e| e.to_string())?)?;
         let more = response.has_more;
@@ -180,15 +213,28 @@ pub fn enroll(
         HistoryDb::open(&tokenwhor_store::history_db_path()).map_err(|e| (1, e.to_string()))?;
     let data_dir = tokenwhor_store::data_dir();
     let _guard = client::lock_config(&data_dir).map_err(|e| (1, e))?;
-    let (cloud, device) =
-        enroll_locked(&data_dir, &db, &url, name, owner_token, || false).map_err(|e| (1, e))?;
+    let (cloud, device) = enroll_locked_with(
+        &data_dir,
+        &db,
+        &url,
+        name,
+        owner_token,
+        CLI_REQUEST_TIMEOUT,
+        || false,
+    )
+    .map_err(|e| (1, e))?;
     db.merge_all(scanned, true).map_err(|e| {
         (
             1,
             format!("enrolled, but local history was not retained: {e}"),
         )
     })?;
-    Ok(finish_initial_sync(&cloud, &device.name))
+    Ok(finish_initial_sync_with(
+        &cloud,
+        &device.name,
+        CLI_REQUEST_TIMEOUT,
+        CLI_SYNC_BUDGET,
+    ))
 }
 
 pub(crate) fn validate_enrollment(url: &str, name: &str) -> Result<(), (i32, String)> {
@@ -206,7 +252,16 @@ pub(crate) fn validate_enrollment(url: &str, name: &str) -> Result<(), (i32, Str
 }
 
 pub(crate) fn finish_initial_sync(cloud: &BoundCloud<'_>, name: &str) -> Enrollment {
-    match sync_locked_cloud(cloud) {
+    finish_initial_sync_with(cloud, name, REQUEST_TIMEOUT, STARTUP_BUDGET)
+}
+
+fn finish_initial_sync_with(
+    cloud: &BoundCloud<'_>,
+    name: &str,
+    request_timeout: Duration,
+    budget: Duration,
+) -> Enrollment {
+    match sync_locked_cloud_with(cloud, request_timeout, budget) {
         Ok(()) => Enrollment::Synced(format!("Enrolled {name} and completed initial sync.")),
         Err(e) => Enrollment::Pending(format!("enrolled; initial sync is pending: {e}")),
     }
