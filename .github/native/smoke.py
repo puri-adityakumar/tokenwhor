@@ -14,13 +14,19 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from itertools import cycle
 from pathlib import Path
 
 import psutil
 import pyte
-from PIL import Image, ImageGrab, ImageOps, ImageStat
+from PIL import Image, ImageChops, ImageGrab, ImageOps, ImageStat
 
 WINDOWS = sys.platform == "win32"
+# Scale, shadow lift, and Tesseract page segmentation. Use sparse text (11)
+# for dashboards and retry Windows' small text and dense widgets at 3x.
+OCR_PROFILES = [(2, False, "11")]
+if WINDOWS:
+    OCR_PROFILES.extend([(3, True, "11"), (3, False, "6")])
 SOURCES = ["--offline", "--no-history", "--sources=claude,qwen"]
 TIMEOUT = 45
 
@@ -220,10 +226,16 @@ class Desktop:
 
     def window_by_pid(self, pid, title):
         if WINDOWS:
+            from win32gui import ClientToScreen, GetClientRect
+
             for window in self.win32.windows(process=pid, visible_only=True):
                 if window.window_text() == title:
-                    rect = window.rectangle()
-                    return rect.left, rect.top, rect.right, rect.bottom
+                    # GetWindowRect includes invisible resize borders where a
+                    # screenshot picks up text from the desktop behind the app.
+                    left, top, right, bottom = GetClientRect(window.handle)
+                    self.input_window = window
+                    return (*ClientToScreen(window.handle, (left, top)),
+                            *ClientToScreen(window.handle, (right, bottom)))
             return None
 
         result = run(["xdotool", "search", "--onlyvisible", "--all", "--pid", str(pid),
@@ -251,16 +263,15 @@ class Desktop:
         else:
             run(["xdotool", "mousemove", "--sync", *map(str, point), "click", "1"]).check_returncode()
 
-    @staticmethod
-    def key(key):
+    def key(self, key):
         if WINDOWS:
-            from pywinauto.keyboard import send_keys
-
-            send_keys(key)
+            # GPUI handles shortcuts on WM_KEYDOWN. Unicode VK_PACKET input
+            # only produces text. Focus the window whose frame we just checked.
+            self.input_window.type_keys(key, set_foreground=True, vk_packet=False)
         else:
             run(["xdotool", "key", key]).check_returncode()
 
-    def tray_icon(self):
+    def tray_icon(self, evidence):
         if WINDOWS:
             roots = []
             for class_name in ("Shell_TrayWnd", "NotifyIconOverflowWindow",
@@ -295,7 +306,16 @@ class Desktop:
             if rect is not None:
                 x, y, right, bottom = rect
                 if 24 <= right - x <= 60 and 24 <= bottom - y <= 60:
-                    return (x + right) // 2, (y + bottom) // 2
+                    # XFCE registers the item on D-Bus before it paints the icon.
+                    # Locate its amber artwork in the isolated notification area.
+                    frame = ImageGrab.grab(bbox=rect).convert("RGB")
+                    frame.save(evidence / "tray-panel.png")
+                    red, green, blue = frame.split()
+                    warm = ImageChops.darker(ImageChops.subtract(red, green),
+                                             ImageChops.subtract(green, blue))
+                    mark = warm.point(lambda value: 255 if value >= 20 else 0).getbbox()
+                    if mark is not None:
+                        return x + (mark[0] + mark[2]) // 2, y + (mark[1] + mark[3]) // 2
         return None
 
 
@@ -303,19 +323,22 @@ def normalized(text):
     return re.sub(r"[^a-z0-9]", "", text.casefold())
 
 
-def read_screen(rect, path):
+def read_screen(rect, path, scale, lift_shadows, page_mode):
     image = ImageGrab.grab(bbox=rect, all_screens=WINDOWS)
     image.save(path)
     gray = ImageOps.grayscale(image)
     if ImageStat.Stat(gray).median[0] < 128:
+        if lift_shadows:
+            # Lift dark antialiased strokes so OCR can read the chart captions.
+            gray = gray.point(lambda value: round(255 * (value / 255) ** 0.5))
         gray = ImageOps.invert(gray)
     gray = ImageOps.autocontrast(gray)
     with tempfile.TemporaryDirectory(prefix="tokenwhor-ocr-") as temp:
         input_file = Path(temp) / "ocr.png"
-        gray.resize((gray.width * 2, gray.height * 2), Image.Resampling.LANCZOS).save(input_file)
-        output = run(["tesseract", input_file, "stdout", "-l", "eng", "--psm", "11", "tsv"], check=True)
+        gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS).save(input_file)
+        output = run(["tesseract", input_file, "stdout", "-l", "eng", "--psm", page_mode, "tsv"], check=True)
     lines = {}
-    for row in csv.DictReader(output.stdout.splitlines(), delimiter="\t"):
+    for row in csv.DictReader(output.stdout.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE):
         if row.get("level") == "5" and row["text"].strip():
             key = tuple(row[item] for item in ("block_num", "par_num", "line_num"))
             lines.setdefault(key, []).append(row)
@@ -325,13 +348,15 @@ def read_screen(rect, path):
 def check_frame(desktop, process, title, label, evidence, *markers, click=None):
     path = evidence / f"{label}.png"
     missing = set(markers)
+    profiles = cycle(OCR_PROFILES)
 
     def capture():
         nonlocal missing
         rect = desktop.window(process, title)
         if rect is None:
             return None
-        lines = list(read_screen(rect, path))
+        scale, lift_shadows, page_mode = next(profiles)
+        lines = list(read_screen(rect, path, scale, lift_shadows, page_mode))
         text = "\n".join(" ".join(row["text"] for row in line) for line in lines)
         path.with_suffix(".txt").write_text(text + "\n", encoding="utf-8")
         missing = {marker for marker in markers if normalized(marker) not in normalized(text)}
@@ -341,13 +366,18 @@ def check_frame(desktop, process, title, label, evidence, *markers, click=None):
             return True
         for line in lines:
             for start in range(len(line)):
+                # OCR can read the button border as a separate "|" word. Only
+                # click a word that contributes text to the matched label.
+                if not normalized(line[start]["text"]):
+                    continue
                 for end in range(start + 1, len(line) + 1):
                     words = line[start:end]
                     phrase = normalized(" ".join(word["text"] for word in words))
                     if phrase == normalized(click):
                         left, top, width, height = (int(words[0][key]) for key in
                                                     ("left", "top", "width", "height"))
-                        return rect[0] + (2 * left + width) // 4, rect[1] + (2 * top + height) // 4
+                        return (rect[0] + (2 * left + width) // (2 * scale),
+                                rect[1] + (2 * top + height) // (2 * scale))
         return None
 
     try:
@@ -403,7 +433,7 @@ def check_desktop(binary, env, evidence, timings):
                     "Daily mean", "7-day total 4", "Columns")
 
     with launch(binary, ["--menu-bar"], env, evidence, "tray") as process:
-        icon = wait_for("TokenWhor notification icon", desktop.tray_icon, process)
+        icon = wait_for("TokenWhor notification icon", lambda: desktop.tray_icon(evidence), process)
         start = time.perf_counter()
         desktop.click(icon)
         qwen = check_frame(desktop, process, "TokenWhor Widget", "widget", evidence,

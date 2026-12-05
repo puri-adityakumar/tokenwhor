@@ -5,10 +5,10 @@ mod platform;
 #[path = "tray/windows.rs"]
 mod platform;
 
-#[cfg(target_os = "linux")]
-pub use platform::panel_bounds;
 #[cfg(target_os = "windows")]
 pub use platform::position_panel;
+#[cfg(target_os = "linux")]
+pub use platform::{panel_bounds, set_x11_title};
 
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, Cursor, Write};
@@ -174,7 +174,7 @@ fn icon() -> Result<(Vec<u8>, u32, u32), png::DecodingError> {
     let info = reader.next_frame(&mut rgba)?;
     rgba.truncate(info.buffer_size());
     debug_assert_eq!(info.color_type, png::ColorType::Rgba);
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel[..3].copy_from_slice(&[229, 169, 60]);
     }
     Ok((rgba, info.width, info.height))

@@ -6,14 +6,15 @@ use ksni::{Icon, ToolTip, Tray};
 use std::error::Error;
 use std::sync::mpsc::Sender;
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
+use x11rb::wrapper::ConnectionExt as _;
 
 pub struct StatusItem(Handle<Item>);
 
 impl StatusItem {
     pub fn new(tx: Sender<Event>) -> Result<Self, Box<dyn Error>> {
         let (mut pixels, width, height) = icon()?;
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             // StatusNotifierItem expects ARGB32 in network byte order.
             pixel.rotate_right(1);
         }
@@ -168,4 +169,78 @@ fn x11_panel_bounds(
         point(px(x as f32 / scale), px(y as f32 / scale)),
         size,
     ))
+}
+
+pub fn set_x11_title(title: &'static str, cx: &App) {
+    if gpui::guess_compositor() != "X11" {
+        return;
+    }
+    // GPUI 0.2.2 can leave MapNotify queued in XCB after its synchronous
+    // window setup. Publish the UTF-8 title from a separate connection
+    // after the update so PropertyNotify wakes the X11 event source.
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .spawn(async move {
+                let _ = publish_x11_title(title);
+            })
+            .detach();
+    })
+    .detach();
+}
+
+fn publish_x11_title(title: &str) -> Result<(), Box<dyn Error>> {
+    let (connection, screen) = x11rb::connect(None)?;
+    let root = connection.setup().roots[screen].root;
+    let pid_atom = connection.intern_atom(true, b"_NET_WM_PID")?.reply()?.atom;
+    let utf8 = connection.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+    let net_name = connection
+        .intern_atom(false, b"_NET_WM_NAME")?
+        .reply()?
+        .atom;
+    // GPUI has already created the X11 window. Walking the server's window
+    // tree also finds unmapped popups and windows in a WM decoration frame.
+    // Retry if the WM reparents a window while we are walking the tree.
+    for attempt in 0..3 {
+        let mut pending = std::collections::VecDeque::from([root]);
+        while let Some(parent) = pending.pop_front() {
+            let Ok(tree) = connection.query_tree(parent)?.reply() else {
+                continue;
+            };
+            for window in tree.children.into_iter().rev() {
+                let Ok(pid) = connection
+                    .get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 1)?
+                    .reply()
+                else {
+                    continue;
+                };
+                if pid.value32().and_then(|mut values| values.next()) != Some(std::process::id()) {
+                    pending.push_back(window);
+                    continue;
+                }
+                let Ok(name) = connection
+                    .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 64)?
+                    .reply()
+                else {
+                    continue;
+                };
+                if name.value == title.as_bytes() {
+                    connection
+                        .change_property8(
+                            PropMode::REPLACE,
+                            window,
+                            net_name,
+                            utf8,
+                            title.as_bytes(),
+                        )?
+                        .check()?;
+                    return Ok(());
+                }
+                pending.push_back(window);
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    Err("window closed before the X11 title was published".into())
 }
