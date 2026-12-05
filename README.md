@@ -56,9 +56,9 @@ brew upgrade --cask --no-quarantine puri-adityakumar/tokenwhor/tokenwhor-desktop
 
 Download separate Desktop or CLI/TUI archives (plus `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/puri-adityakumar/tokenwhor/releases):
 
-- **macOS (Apple Silicon):** `Tokenwhor-macos-arm64.zip` (Desktop + widget) and `tokenwhor-cli-macos-arm64.tar.gz` (CLI + TUI)
+- **macOS (Apple Silicon):** `Tokenwhor-macos-arm64.dmg` (or `.zip`, Desktop + widget) and `tokenwhor-cli-macos-arm64.tar.gz` (CLI + TUI)
 - **Linux (`x86_64`):** `tokenwhor-desktop-linux-x86_64.tar.gz` and `tokenwhor-cli-linux-x86_64.tar.gz`
-- **Windows (`x86_64`):** `tokenwhor-desktop-windows-x86_64.zip` and `tokenwhor-cli-windows-x86_64.zip`
+- **Windows (`x86_64`):** `tokenwhor-desktop-windows-x86_64.exe` (or `.zip`, Desktop + tray) and `tokenwhor-cli-windows-x86_64.zip` (CLI + TUI)
 
 Platform notes for prebuilt desktop downloads:
 - **macOS:** Release builds are ad-hoc signed rather than Apple-notarized. Clear quarantine once after downloading through a browser:

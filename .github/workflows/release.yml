@@ -89,11 +89,15 @@ jobs:
       - name: Package macOS downloads
         if: runner.os == 'macOS'
         run: |
-          mkdir -p "$RUNNER_TEMP/dist"
+          mkdir -p "$RUNNER_TEMP/dist" "$RUNNER_TEMP/dmg-stage"
           TOKENWHOR_APPLICATIONS_DIR="$RUNNER_TEMP/app" ./scripts/install-macos.sh
           ditto -c -k --sequesterRsrc --keepParent \
             "$RUNNER_TEMP/app/Tokenwhor.app" \
             "$RUNNER_TEMP/dist/Tokenwhor-macos-arm64.zip"
+          cp -R "$RUNNER_TEMP/app/Tokenwhor.app" "$RUNNER_TEMP/dmg-stage/"
+          ln -s /Applications "$RUNNER_TEMP/dmg-stage/Applications"
+          hdiutil create -volname "Tokenwhor" -srcfolder "$RUNNER_TEMP/dmg-stage" -ov -format UDZO \
+            "$RUNNER_TEMP/dist/Tokenwhor-macos-arm64.dmg"
           tar -C target/release -czf "$RUNNER_TEMP/dist/tokenwhor-cli-macos-arm64.tar.gz" tokenwhor-rs
 
       - name: Package Linux downloads
@@ -109,6 +113,7 @@ jobs:
         run: |
           $dist = Join-Path $env:RUNNER_TEMP 'dist'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item target/release/tokenwhor-desktop.exe (Join-Path $dist 'tokenwhor-desktop-windows-x86_64.exe') -Force
           Compress-Archive -Path target/release/tokenwhor-rs.exe -DestinationPath (Join-Path $dist 'tokenwhor-cli-windows-x86_64.zip') -Force
           Compress-Archive -Path target/release/tokenwhor-desktop.exe -DestinationPath (Join-Path $dist 'tokenwhor-desktop-windows-x86_64.zip') -Force
 
