@@ -321,11 +321,134 @@ impl UsagePeriods {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefreshCooldown {
+    ThirtySeconds,
+    FifteenMinutes,
+    OneHour,
+    #[default]
+    ThreeHours,
+    Manual,
+}
+
+impl RefreshCooldown {
+    pub const ALL: [Self; 5] = [
+        Self::ThirtySeconds,
+        Self::FifteenMinutes,
+        Self::OneHour,
+        Self::ThreeHours,
+        Self::Manual,
+    ];
+
+    const FILE: &'static str = "refresh-cooldown";
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ThirtySeconds => "30s",
+            Self::FifteenMinutes => "15m",
+            Self::OneHour => "1h",
+            Self::ThreeHours => "3h",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub const fn control_id(self) -> &'static str {
+        match self {
+            Self::ThirtySeconds => "cooldown-30s",
+            Self::FifteenMinutes => "cooldown-15m",
+            Self::OneHour => "cooldown-1h",
+            Self::ThreeHours => "cooldown-3h",
+            Self::Manual => "cooldown-manual",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ThirtySeconds => "30s",
+            Self::FifteenMinutes => "15m",
+            Self::OneHour => "1h",
+            Self::ThreeHours => "3h",
+            Self::Manual => "Manual only",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::ThirtySeconds => {
+                "Wait 30 seconds before auto-refreshing on window reopen. Manual refresh always works."
+            }
+            Self::FifteenMinutes => {
+                "Wait 15 minutes before auto-refreshing on window reopen. Manual refresh always works."
+            }
+            Self::OneHour => {
+                "Wait 1 hour before auto-refreshing on window reopen. Manual refresh always works."
+            }
+            Self::ThreeHours => {
+                "Wait 3 hours before auto-refreshing on window reopen. Manual refresh always works."
+            }
+            Self::Manual => "Only refresh when you click Refresh or press r.",
+        }
+    }
+
+    pub const fn seconds(self) -> Option<u64> {
+        match self {
+            Self::ThirtySeconds => Some(30),
+            Self::FifteenMinutes => Some(15 * 60),
+            Self::OneHour => Some(60 * 60),
+            Self::ThreeHours => Some(3 * 60 * 60),
+            Self::Manual => None,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "30s" => Some(Self::ThirtySeconds),
+            "15m" => Some(Self::FifteenMinutes),
+            "1h" => Some(Self::OneHour),
+            "3h" => Some(Self::ThreeHours),
+            "manual" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&tokenwhor_store::data_dir())
+    }
+
+    fn load_from(dir: &std::path::Path) -> Self {
+        std::fs::read_to_string(dir.join(Self::FILE))
+            .ok()
+            .and_then(|raw| Self::parse(&raw))
+            .unwrap_or_default()
+    }
+
+    pub fn save(self) -> std::io::Result<()> {
+        self.save_to(&tokenwhor_store::data_dir())
+    }
+
+    fn save_to(self, dir: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(Self::FILE), self.id())
+    }
+
+    pub fn is_stale_after(self, elapsed: Option<std::time::Duration>) -> bool {
+        match elapsed {
+            None => true,
+            Some(elapsed) => self.seconds().is_some_and(|secs| elapsed.as_secs() >= secs),
+        }
+    }
+
+    pub fn is_stale(self, updated: Option<std::time::Instant>) -> bool {
+        self.is_stale_after(updated.map(|at| at.elapsed()))
+    }
+}
+
 pub struct Usage {
     pub options: StatsOptions,
     service: Option<StatsService>,
     worker: Option<Task<()>>,
     updated: Option<std::time::Instant>,
+    refresh_cooldown: RefreshCooldown,
     pub periods: Option<UsagePeriods>,
     pub error: Option<String>,
     pub live_only: bool,
@@ -339,10 +462,26 @@ impl Usage {
             service: Some(StatsService::new(options)),
             worker: None,
             updated: None,
+            refresh_cooldown: RefreshCooldown::load(),
             periods: None,
             error: None,
             live_only,
         }
+    }
+
+    pub fn refresh_cooldown(&self) -> RefreshCooldown {
+        self.refresh_cooldown
+    }
+
+    pub fn set_refresh_cooldown(
+        &mut self,
+        cooldown: RefreshCooldown,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        self.refresh_cooldown = cooldown;
+        let result = cooldown.save();
+        cx.notify();
+        result
     }
 
     pub fn apply_profile(
@@ -376,7 +515,7 @@ impl Usage {
     }
 
     pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
-        if self.updated.is_none_or(|at| at.elapsed().as_secs() >= 30) {
+        if self.refresh_cooldown.is_stale(self.updated) {
             self.refresh(cx);
         }
     }
@@ -395,9 +534,11 @@ impl Usage {
             let (service, result) = load.await;
             let _ = entity.update(cx, |state, cx| {
                 state.service = Some(service);
-                state.updated = Some(std::time::Instant::now());
                 match result {
-                    Ok(periods) => state.periods = Some(periods),
+                    Ok(periods) => {
+                        state.periods = Some(periods);
+                        state.updated = Some(std::time::Instant::now());
+                    }
                     Err(error) => state.error = Some(error),
                 }
                 state.worker = None;
@@ -410,6 +551,28 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "tokenwhor-desktop-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn disconnect_resets_the_remote_selector_and_keeps_local_selection() {
@@ -422,5 +585,47 @@ mod tests {
         usage.options.device = "this".into();
         usage.reset_remote_device();
         assert_eq!(usage.options.device, "this");
+    }
+
+    #[test]
+    fn default_refresh_cooldown_is_three_hours() {
+        assert_eq!(RefreshCooldown::default(), RefreshCooldown::ThreeHours);
+        assert_eq!(RefreshCooldown::ThreeHours.seconds(), Some(3 * 60 * 60));
+    }
+
+    #[test]
+    fn refresh_cooldown_persists_and_falls_back_to_default() {
+        let dir = TempDir::new("cooldown");
+        assert_eq!(
+            RefreshCooldown::load_from(&dir.0),
+            RefreshCooldown::ThreeHours
+        );
+
+        for option in RefreshCooldown::ALL {
+            option.save_to(&dir.0).unwrap();
+            assert_eq!(RefreshCooldown::load_from(&dir.0), option);
+        }
+
+        std::fs::write(dir.0.join(RefreshCooldown::FILE), "bogus\n").unwrap();
+        assert_eq!(
+            RefreshCooldown::load_from(&dir.0),
+            RefreshCooldown::ThreeHours
+        );
+    }
+
+    #[test]
+    fn refresh_cooldown_staleness_handles_initial_load_boundaries_and_manual() {
+        for option in RefreshCooldown::ALL {
+            assert!(option.is_stale_after(None));
+            assert!(!option.is_stale_after(Some(Duration::from_secs(0))));
+        }
+
+        assert!(!RefreshCooldown::ThirtySeconds.is_stale_after(Some(Duration::from_secs(29))));
+        assert!(RefreshCooldown::ThirtySeconds.is_stale_after(Some(Duration::from_secs(30))));
+
+        assert!(!RefreshCooldown::ThreeHours.is_stale_after(Some(Duration::from_secs(10_799))));
+        assert!(RefreshCooldown::ThreeHours.is_stale_after(Some(Duration::from_secs(10_800))));
+
+        assert!(!RefreshCooldown::Manual.is_stale_after(Some(Duration::from_secs(86_400))));
     }
 }

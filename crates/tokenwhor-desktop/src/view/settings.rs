@@ -1,5 +1,6 @@
 //! Returning-device settings. First launch continues through the shared setup wizard.
 use super::*;
+use crate::data::RefreshCooldown;
 use tokenwhor_app::onboarding::{Action, Page};
 
 fn section_for(page: Page) -> Page {
@@ -306,6 +307,57 @@ impl Dashboard {
                     })),
             );
         }
+        let cooldown = usage.refresh_cooldown();
+        let refresh_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded_lg()
+            .bg(rgb(c.surface))
+            .border_1()
+            .border_color(rgb(c.rule))
+            .p_4()
+            .child(
+                split()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Auto-refresh on reopen"),
+                            )
+                            .child(self.small(cooldown.description())),
+                    )
+                    .child(div().flex().flex_wrap().gap_1().children(
+                        RefreshCooldown::ALL.into_iter().map(|option| {
+                            self.control(
+                                option.control_id(),
+                                option.label(),
+                                cooldown == option,
+                                cx,
+                                move |this, _, cx| {
+                                    let result = this
+                                        .usage
+                                        .update(cx, |u, cx| u.set_refresh_cooldown(option, cx));
+                                    if let Some(w) = &mut this.setup {
+                                        w.message = match result {
+                                            Ok(()) => String::new(),
+                                            Err(e) => {
+                                                format!("Could not save refresh setting: {e}")
+                                            }
+                                        };
+                                    }
+                                },
+                            )
+                        }),
+                    )),
+            );
         let mut body = div()
             .flex()
             .flex_col()
@@ -313,7 +365,8 @@ impl Dashboard {
             .child(card)
             .when_some(error, |d, e| {
                 d.child(div().text_color(rgb(c.accent)).child(e.clone()))
-            });
+            })
+            .child(refresh_card);
         if let Some(data) = data {
             body = body
                 .child(
