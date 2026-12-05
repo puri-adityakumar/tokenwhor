@@ -19,17 +19,15 @@ All 18 readers scan local agent data in **read-only mode** inside isolated, time
 
 | Agent | `--sources` ID | Agent | `--sources` ID |
 | --- | --- | --- | --- |
-| Amp | `amp` | Hermes | `hermes` |
-| Claude Code | `claude` | Kimi CLI | `kimi` |
-| Cline | `cline` | OpenCode | `opencode` |
-| Codebuff | `codebuff` | Pi | `pi` |
-| Codex CLI | `codex` | Qwen Code | `qwen` |
-| Command Code | `commandcode` | ZCode | `zcode` |
-| Crush | `crush` | Zed | `zed` |
-| Droid (Factory) | `droid` | | |
-| Gemini CLI | `gemini` | | |
-| Goose | `goose` | | |
-| Grok CLI | `grok` | | |
+| Amp | `amp` | Goose | `goose` |
+| Claude Code | `claude` | Grok CLI | `grok` |
+| Cline | `cline` | Hermes | `hermes` |
+| Codebuff | `codebuff` | Kimi CLI | `kimi` |
+| Codex CLI | `codex` | OpenCode | `opencode` |
+| Command Code | `commandcode` | Pi | `pi` |
+| Crush | `crush` | Qwen Code | `qwen` |
+| Droid (Factory) | `droid` | ZCode | `zcode` |
+| Gemini CLI | `gemini` | Zed | `zed` |
 
 ## Install
 
