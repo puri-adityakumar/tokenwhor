@@ -81,12 +81,13 @@ keep local and cached history without cloud requests, or `--no-history` for a
 live scan without retained history or cloud sync.
 
 Cloud sync is off by default. To combine your own devices, deploy the optional
-[Rust sync service](crates/tokenwhor-server/README.md) with a dedicated
-PostgreSQL database. Use **Connect a device** in `--setup` or
-`cloud enroll` to pair with it. Enrolled devices sync on viewer use or
-explicit `sync`. Select `--device this`, `--device all`, or
-`--device DEVICE_ID`. Usage is additive across devices, so copies of the same
-source logs on two devices can count twice.
+[Rust sync service](crates/tokenwhor-server/README.md) with PostgreSQL (a root
+`render.yaml` Blueprint and `.env.example` are included). Generate a short-lived
+one-time pairing code with `tokenwhor-rs cloud pair-code create` and enroll each
+device through **Connect a device** in `--setup` or `tokenwhor-rs cloud enroll`.
+Enrolled devices sync on viewer use or explicit `sync`. Select `--device this`,
+`--device all`, or `--device DEVICE_ID`. Usage is additive across devices, so
+copies of the same source logs on two devices can count twice.
 
 Sync snapshots omit prompts, session titles, project paths and raw account or
 session identifiers. Usage totals and derived identifiers are visible to the

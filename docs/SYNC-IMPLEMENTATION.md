@@ -1,56 +1,42 @@
-# Device sync implementation contract
+# Device sync contract
 
-This supersedes the earlier local-only cloud cuts. Native Rust CLI + future GPUI share local SQLite. Game deferred. No files or old TS code removed.
+`tokenwhor-cli`, `tokenwhor-desktop`, and `tokenwhor-server` share the wire
+contract in `crates/tokenwhor-sync/src/protocol.rs` and local SQLite history in
+`crates/tokenwhor-store`.
 
-## Agreed behavior
+## Behavior
 
-- Local-first, no credentials/network required. Persist scans on use.
-- Optional Rust HTTPS service backed by Postgres. No direct client database credentials or MCP.
-- Sync on first enrollment, viewer use, explicit sync; no mandatory background worker. No sync for help, collector child processes, validation failures or explicit offline.
-- Device histories are separate and additive: D1 10M + D2 5M = All 15M. Same raw session ID on different devices is NOT deduped away. Repeated upload from one device does not inflate data. Never run cross-device dedupe on flattened raw session IDs.
-- Retain origin metadata. Downloads go to separate cache and never upload as local changes.
-- Display this/all/device-ID views and last sync status. Offline shows local/cached data.
-- Existing local history is backfilled on enrollment. Local retention policy remains; protocol accepts revision-guarded replacements, not additive deltas.
-- Public sharing opt-in with allowlisted aggregate JSON and SVG. No prompts/titles/project paths/raw account IDs in wire payload. Key is local SHA256 opaque identifier. Protocol types in tokenwhor-sync/src/protocol.rs are shared authoritative contract.
+- Local-first: no credentials or network required. Scans persist locally on use.
+- Optional Rust HTTPS service backed by PostgreSQL (`tokenwhor-server`). Clients never hold direct database credentials.
+- Sync runs on first enrollment, interactive viewer use, and explicit `sync`; no mandatory background daemon. Help, collector child processes, validation failures, and `--offline` never sync.
+- Device histories are separate and additive: D1 10M + D2 5M = All 15M. Identical raw session IDs on different devices are never deduplicated away, while repeated uploads from the same device are idempotent.
+- Origin metadata is retained. Downloaded snapshots live in a separate remote cache and are never re-queued as local changes.
+- Views support `--device this`, `--device all`, and `--device DEVICE_ID`. Offline mode displays local and cached data.
+- Existing local history is backfilled on enrollment. The protocol accepts revision-guarded snapshot replacements, not additive deltas.
+- Public sharing is opt-in with allowlisted aggregate JSON and SVG only. Prompts, session titles, project paths, and raw account/session IDs never leave the device; session keys are opaque local SHA-256 identifiers.
 
 ## Routes (v1)
 
-- POST /v1/enroll : bearer owner bootstrap secret; EnrollRequest -> Enrollment. Owner token MUST NOT be persisted by client; device token persisted restrictively. Personal single-owner server MVP, not public SaaS signup. Owner passed env/interactive hidden input, never printed.
-- POST /v1/push : device bearer; PushRequest -> PushResponse.
-- GET /v1/pull?cursor=N&limit=200 : device bearer; PullResponse, account-scoped changes and device list.
-- GET /v1/devices : device bearer; DevicesResponse.
-- PATCH /v1/devices/{id} : owner bearer; RenameRequest -> DeviceInfo.
-- DELETE /v1/devices/{id} : owner bearer; revoke (keeps existing history), DeviceInfo response. Check revoked on every private read/write.
-- GET /api/public/{slug}/stats and /api/public/{slug}/card.svg : only if server sharing enabled. Counts, token buckets, costs/floors, device/harness summaries, updatedAt. No device IDs or session records publicly.
-- GET /health : no secrets.
+- `GET /health` : unauthenticated liveness check (`?db=true` verifies PostgreSQL connectivity and auto-reconnects if idle/closed).
+- `GET /v1/status` : owner or active device bearer; `AccountStatusResponse` (active/revoked device counts, synced session count, last sync timestamp, cursor).
+- `POST /v1/pairing-codes` : owner bearer; creates a short-lived one-time pairing code (`XXXX-XXXX-XXXX`, default 300s, range 60-900s, SHA-256 hashed in Postgres, max 20 active).
+- `GET /v1/pairing-codes` : owner bearer; lists active pairing code metadata without exposing plaintext codes.
+- `DELETE /v1/pairing-codes/{id}` : owner bearer; revokes an unused pairing code.
+- `POST /v1/enroll` : accepts either `OWNER_TOKEN` or a valid unused, unexpired pairing code as bearer; `EnrollRequest -> Enrollment`. Owner tokens and pairing codes are never persisted by the client; only the issued per-device token is stored restrictively. Pairing codes are marked used atomically on success.
+- `POST /v1/push` : active device bearer; `PushRequest -> PushResponse`.
+- `GET /v1/pull?cursor=N&limit=200` : active device bearer; `PullResponse`, account-scoped changes and device list.
+- `GET /v1/devices?status=active|revoked|all` : owner or active device bearer; `DevicesResponse` with per-device `sessionCount`.
+- `GET /v1/devices/{id}` : owner or active device bearer; `DeviceDetailResponse` with `sessionCount`.
+- `PATCH /v1/devices/{id}` : owner bearer; `RenameRequest -> DeviceInfo`.
+- `DELETE /v1/devices/{id}` : owner bearer; revokes a device (retains uploaded history), returns `DeviceInfo`. Revoked devices are rejected on every private read/write.
+- `GET /api/public/{slug}/stats` and `/api/public/{slug}/card.svg` : enabled only when `PUBLIC_SHARING=true` and `PUBLIC_SLUG` are set. Aggregate counts, token buckets, cost floor, harness summary, and update time only; no device IDs or session records.
 
-Unknown protocol versions rejected. Bounded body/batch/field sizes. Newer revision wins even if smaller; equal revision/different payload => 409 atomic rejection; older revisions ack without replacing. Server receipt only after DB commit. All session updates and cursor increment in same transaction. Pull cursor must be safe under concurrent commits (serialize per-owner/account writes; do not use unchecked global sequence commit order). Pages never skip data.
+## Consistency and ordering
 
-Enrollment now sends the stable local installation ID. Owner-authorized
-re-enrollment rotates that installation's token, preserving device identity and
-history. The client commits a monotonically increasing attempt number in SQLite
-before each request and sends it in the optional `X-Tokenwhor-Enrollment-Attempt`
-header. The server rejects numbers at or below the last accepted attempt for
-that installation with HTTP 409 and `X-Tokenwhor-Enrollment-Floor`. The client
-can retry once with a number above that floor while it still holds the
-installation lock. This lets an installation re-enroll after restoring an older
-counter. See the server README for deployment order and legacy compatibility.
+Unknown protocol versions are rejected. Body, batch, and field sizes are bounded. Newer revisions replace older snapshots even when totals decrease; equal revisions with identical payloads are acknowledged idempotently, while equal revisions with different payloads return `409 Conflict` atomically. Older revisions are acknowledged without replacement. All session updates and cursor increments commit in one serialized transaction so pull pages never skip committed rows.
 
-Switching server bindings clears downloaded cache/cursor and queues
-retained local snapshots again without resetting per-record revisions. Cloning
-an enrolled SQLite/config pair to two active machines is unsupported.
+Enrollment sends the stable local installation ID. Re-enrollment rotates that installation's token while preserving device identity and history. The client commits a monotonically increasing attempt number in SQLite before each request and sends it in `X-Tokenwhor-Enrollment-Attempt`. The server rejects numbers at or below the last accepted attempt with HTTP `409` and `X-Tokenwhor-Enrollment-Floor`, letting the client retry once above that floor while holding the installation lock. See `crates/tokenwhor-server/README.md` for deployment notes.
 
-Automatic source pruning never removes retained sessions. A sync tombstone
-means an old stored identity was explicitly removed/replaced (for example by
-account enrichment); it is not a command to delete source files or a device's
-entire history. Revocation keeps uploaded history.
+Switching server bindings clears the downloaded cache and cursor and re-queues retained local snapshots without resetting per-record revisions. Cloning an enrolled SQLite/config pair onto two active machines is unsupported.
 
-## Ownership during parallel implementation
-
-- Orchestrator: protocol base, root workspace membership/lockfile, integration, final docs.
-- Local agent: tokenwhor-store ONLY (including dependency manifest, migrations/tests), additive cloud cache/outbox/device identity APIs; no dependency cycle with sync (sync depends core only).
-- Server agent: tokenwhor-server ONLY; HTTP/Postgres, deployment files inside crate; tests. May add crate deps, not root Cargo.toml or lockfile.
-- Client agent: tokenwhor-sync ONLY except stable protocol.rs (request protocol changes via report); HTTP client, secret config, snapshot conversion and shared device-view projection/tests.
-- CLI agent: tokenwhor-cli ONLY; use contract with sibling agents' APIs, no root/other crate changes. Focus cloud commands/filter integration + sync-on-use, no graphs in this slice.
-
-No source/config changes outside owned scope; no commits, pushes, production scans/sync/import/service or real DB calls. Tests use temp fixture state. Use isolated CARGO_TARGET_DIR; do not print secrets. New crates use existing core and serde types. No GPUI scaffolding/graph studio in cloud slice; report clearly deferred features.
+Automatic source pruning never removes retained sessions. A sync tombstone means an old stored identity was explicitly removed or replaced (for example by account enrichment); it never deletes source files or a device's full history. Revocation retains uploaded history.

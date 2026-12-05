@@ -2,8 +2,8 @@ name: native-release
 
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       windows_runner:
@@ -143,3 +143,31 @@ jobs:
           name: native-evidence-windows
           path: ${{ runner.temp }}/tokenwhor-native-evidence
           if-no-files-found: ignore
+
+  macos:
+    runs-on: macos-14
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        id: build
+        run: cargo build --locked --release -p tokenwhor-cli -p tokenwhor-desktop
+
+      - name: Package macOS release binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/tokenwhor-native-bin"
+          tar -C target/release -czf "$RUNNER_TEMP/tokenwhor-native-bin/tokenwhor-macos-arm64.tar.gz" \
+            tokenwhor-rs tokenwhor-desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tokenwhor-macos-arm64
+          path: ${{ runner.temp }}/tokenwhor-native-bin/tokenwhor-macos-arm64.tar.gz
+          if-no-files-found: error
+
+      - name: Test native release packages
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test --locked --release -p tokenwhor-cli -p tokenwhor-desktop

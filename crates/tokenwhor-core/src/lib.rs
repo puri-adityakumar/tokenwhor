@@ -1,10 +1,10 @@
-//! tokenwhor-core — pure domain layer, ported 1:1 from the TS repo's
-//! `packages/core/src`: types, normalize, aggregate, format, history-merge,
-//! quota, summary, the harness registry, and the test builders.
+//! `tokenwhor-core` — pure domain layer: types, normalization, aggregation,
+//! formatting, history merging, quota helpers, summaries, the harness registry,
+//! and test builders.
 //!
-//! This crate is pure by contract — no fs, no db, no network — and depends on
-//! no other tokenwhor crate. The layering rules the TS repo enforced with
-//! `tests/boundaries.test.ts` are enforced here by the Cargo dependency graph.
+//! This crate is pure by contract (no filesystem, database, or network access)
+//! and depends on no other workspace crate, enforced by the Cargo dependency
+//! graph.
 //!
 //! The invariants that are law, not suggestions: disjoint token buckets
 //! summing to the vendor total, grand-total conservation, cost floors and

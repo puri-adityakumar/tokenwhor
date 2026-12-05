@@ -1,18 +1,11 @@
-//! tokenwhor-store — the local SQLite retained history (plan phase P3).
+//! `tokenwhor-store` — local SQLite retained history, backup/import, and cloud
+//! sync cache/outbox state.
 //!
 //! Retained history lives in local SQLite and remains available offline.
 //! Optional cloud sync stores privacy-reduced outbound snapshots and a
 //! separate remote cache; it never mixes downloaded rows into local history.
-//! `import` still reads the legacy `history.sqlite` and JSON backups.
-//!
-//! TS sources ported here:
-//!
-//! | Rust | TS |
-//!|---|---|
-//!| [`HistoryDb`] | `packages/store/src/history-pg.ts` (`PgHistory`) on the schema of `migrations/001_init.sql`, minus `device_id`/RLS |
-//!| [`migrate`] | `packages/store/src/migrate.ts` (embedded migrations, `tw_migrations` version table) |
-//!| [`backup`] | `apps/cli/src/lib/backup.ts` |
-//!| [`legacy`] | `apps/cli/src/commands/import.ts` + `lib/history.ts` (legacy `history.sqlite`, read-only) |
+//! [`legacy`] supports read-only import from older `history.sqlite` files and
+//! JSON backups.
 //!
 //! A write merge persists retained local history and sync outbox changes in
 //! one transaction. Read-only merges do not touch either. Remote snapshots
