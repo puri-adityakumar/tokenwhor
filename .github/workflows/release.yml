@@ -138,3 +138,127 @@ jobs:
           sha256sum * > ../SHA256SUMS.txt
           mv ../SHA256SUMS.txt .
           gh release upload "$TAG" --repo "${{ github.repository }}" --clobber *
+
+  update-homebrew:
+    needs: [release-please, publish]
+    if: ${{ always() && !cancelled() && needs.publish.result == 'success' && (needs.release-please.outputs.release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check Homebrew tap token
+        id: check_token
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew tap update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout Homebrew tap
+        if: steps.check_token.outputs.enabled == 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: puri-adityakumar/homebrew-tokenwhor
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update Formula and Cask from published SHA256SUMS.txt
+        if: steps.check_token.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern SHA256SUMS.txt --dir .
+          VERSION="${TAG#v}"
+          python3 - "$VERSION" <<'PY'
+          import pathlib, sys
+
+          version = sys.argv[1]
+          sums = {}
+          for line in pathlib.Path("SHA256SUMS.txt").read_text().splitlines():
+              parts = line.strip().split()
+              if len(parts) == 2:
+                  sums[parts[1]] = parts[0]
+
+          mac_cli = sums["tokenwhor-cli-macos-arm64.tar.gz"]
+          linux_cli = sums["tokenwhor-cli-linux-x86_64.tar.gz"]
+          mac_desktop = sums["Tokenwhor-macos-arm64.zip"]
+
+          formula = f'''class Tokenwhor < Formula
+            desc "Local-first AI coding token usage tracker (CLI and TUI)"
+            homepage "https://github.com/puri-adityakumar/tokenwhor"
+            version "{version}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/puri-adityakumar/tokenwhor/releases/download/v#{{version}}/tokenwhor-cli-macos-arm64.tar.gz"
+                sha256 "{mac_cli}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/puri-adityakumar/tokenwhor/releases/download/v#{{version}}/tokenwhor-cli-linux-x86_64.tar.gz"
+                sha256 "{linux_cli}"
+              end
+            end
+
+            def install
+              bin.install "tokenwhor-rs"
+            end
+
+            test do
+              assert_match "tokenwhor-rs #{{version}}", shell_output("#{{bin}}/tokenwhor-rs --version")
+            end
+          end
+          '''
+          formula = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in formula.splitlines()) + "\n"
+
+          cask = f'''cask "tokenwhor-desktop" do
+            version "{version}"
+            sha256 "{mac_desktop}"
+
+            url "https://github.com/puri-adityakumar/tokenwhor/releases/download/v#{{version}}/Tokenwhor-macos-arm64.zip"
+            name "Tokenwhor"
+            desc "Local-first AI coding token usage dashboard and menu-bar widget"
+            homepage "https://github.com/puri-adityakumar/tokenwhor"
+
+            depends_on arch: :arm64
+
+            app "Tokenwhor.app"
+
+            caveats <<~EOS
+              Tokenwhor.app is ad-hoc signed rather than Apple-notarized.
+              Install and upgrade with `--no-quarantine`, or clear quarantine once:
+                xattr -cr /Applications/Tokenwhor.app
+            EOS
+
+            zap trash: [
+              "~/Library/Application Support/tokenwhor-rs",
+            ]
+          end
+          '''
+          cask = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in cask.splitlines()) + "\n"
+
+          pathlib.Path("homebrew-tap/Formula/tokenwhor.rb").write_text(formula)
+          pathlib.Path("homebrew-tap/Casks/tokenwhor-desktop.rb").write_text(cask)
+          PY
+
+      - name: Commit and push Homebrew tap update
+        if: steps.check_token.outputs.enabled == 'true'
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
+        run: |
+          cd homebrew-tap
+          if git diff --quiet; then
+            echo "Homebrew tap already up to date for $TAG"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/tokenwhor.rb Casks/tokenwhor-desktop.rb
+          git commit -m "chore(tap): update tokenwhor to $TAG"
+          git push origin main
