@@ -1,17 +1,19 @@
 # tokenwhor
 
+> **Early beta (`0.x`):** Tokenwhor works today, but it is still in its early stages and actively evolving toward its full vision.
+
 Tokenwhor is a local-first Rust tool for tracking AI coding token usage and cost across 18 coding agents. It keeps your history in local SQLite so totals survive log pruning, and optionally syncs anonymized usage across your own machines through a self-hosted server.
 
 ## What's included
 
 Tokenwhor ships as independent installs so you can use just the desktop app, just the terminal tool, or both.
 
-| Component | Binary / App | What it does |
-| --- | --- | --- |
-| **Desktop App** | `Tokenwhor.app` (`tokenwhor-desktop`) | Native macOS GPUI dashboard with charts, agent breakdown, device totals, Settings, and configurable reopen auto-refresh (defaults to 3 hours) |
-| **Menu-Bar Widget** | `Tokenwhor.app` (`--menu-bar`) | Compact macOS menu-bar popup showing this Mac's usage with one-click handoff into the full dashboard |
-| **Terminal UI & CLI** | `tokenwhor-rs` (`tokenwhor-cli`) | Interactive Ratatui TUI (`--watch`), JSON export (`--json`), ANSI stats card (`--card`), and `sync` / `cloud` / `device` subcommands |
-| **Cloud Sync Server** | `tokenwhor-server` | Optional self-hosted HTTPS API backed by PostgreSQL for private multi-device sync with one-time pairing codes |
+| Component | Binary / App | Platforms | What it does |
+| --- | --- | --- | --- |
+| **Desktop App** | `Tokenwhor.app` / `tokenwhor-desktop` | macOS, Linux, Windows | Native GPUI dashboard with charts, agent breakdown, device totals, Settings, and configurable reopen auto-refresh (defaults to 3 hours) |
+| **Menu-Bar / Tray Widget** | `tokenwhor-desktop --menu-bar` | macOS, Linux, Windows | Compact popup showing this device's usage with one-click handoff into the full dashboard |
+| **Terminal UI & CLI** | `tokenwhor-rs` (`tokenwhor-cli`) | macOS, Linux, Windows | Interactive Ratatui TUI (`--watch`), JSON export (`--json`), ANSI stats card (`--card`), and `sync` / `cloud` / `device` subcommands |
+| **Cloud Sync Server** | `tokenwhor-server` | Docker / Linux | Optional self-hosted HTTPS API backed by PostgreSQL for private multi-device sync with one-time pairing codes |
 
 ## Supported agents
 
@@ -50,15 +52,21 @@ brew upgrade puri-adityakumar/tokenwhor/tokenwhor
 brew upgrade --cask --no-quarantine puri-adityakumar/tokenwhor/tokenwhor-desktop
 ```
 
-### GitHub Releases
+### GitHub Releases (macOS, Linux, Windows)
 
-Download the macOS release archive from [GitHub Releases](https://github.com/puri-adityakumar/tokenwhor/releases).
+Download separate Desktop or CLI/TUI archives (plus `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/puri-adityakumar/tokenwhor/releases):
 
-Release builds are ad-hoc signed rather than Apple-notarized. If you download through a browser, clear the macOS quarantine flag once before opening:
+- **macOS (Apple Silicon):** `Tokenwhor-macos-arm64.zip` (Desktop + widget) and `tokenwhor-cli-macos-arm64.tar.gz` (CLI + TUI)
+- **Linux (`x86_64`):** `tokenwhor-desktop-linux-x86_64.tar.gz` and `tokenwhor-cli-linux-x86_64.tar.gz`
+- **Windows (`x86_64`):** `tokenwhor-desktop-windows-x86_64.zip` and `tokenwhor-cli-windows-x86_64.zip`
 
-```sh
-xattr -cr ~/Applications/Tokenwhor.app
-```
+Platform notes for prebuilt desktop downloads:
+- **macOS:** Release builds are ad-hoc signed rather than Apple-notarized. Clear quarantine once after downloading through a browser:
+  ```sh
+  xattr -cr ~/Applications/Tokenwhor.app
+  ```
+- **Windows:** Unsigned browser downloads show a one-time Windows SmartScreen prompt; click **More info → Run anyway**.
+- **Linux:** Runs directly with Vulkan (Wayland or X11). Tray mode (`--menu-bar`) needs a StatusNotifierItem-capable panel (KDE Plasma, GNOME with AppIndicator, or XFCE Status Tray).
 
 ### From source (setup script)
 
@@ -68,23 +76,29 @@ Requires Rust 1.89+ and a C toolchain (for bundled SQLite).
 git clone https://github.com/puri-adityakumar/tokenwhor.git
 cd tokenwhor
 
-# Build, ad-hoc sign, and install ~/Applications/Tokenwhor.app
+# macOS: build, ad-hoc sign, and install ~/Applications/Tokenwhor.app
 ./scripts/install-macos.sh
 
-# Build and install the CLI + Terminal UI (~/.cargo/bin/tokenwhor-rs)
+# Any OS: build and install the CLI + Terminal UI (~/.cargo/bin/tokenwhor-rs)
 cargo install --locked --path crates/tokenwhor-cli
+
+# Linux / Windows: build and install the desktop app
+cargo install --locked --path crates/tokenwhor-desktop
 ```
+
+- **Linux build libraries (Ubuntu/Debian):** `sudo apt-get install -y build-essential pkg-config libfontconfig1-dev libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev`
+- **Windows build note:** Build with the MSVC Rust toolchain and Windows SDK. If `fxc.exe` is not on your `PATH`, set `GPUI_FXC_PATH` to its path.
 
 ## Run locally
 
-### Desktop app & menu-bar widget
+### Desktop app & menu-bar / tray widget
 
 ```sh
-open ~/Applications/Tokenwhor.app          # Full dashboard
-tokenwhor-desktop --menu-bar               # macOS menu-bar widget
+open ~/Applications/Tokenwhor.app          # macOS dashboard (or `tokenwhor-desktop` on Linux/Windows)
+tokenwhor-desktop --menu-bar               # Menu-bar / system tray widget
 ```
 
-First launch walks through agent discovery and local profile setup. Click the menu-bar icon to view this Mac's usage, then choose **Inspect** or **Dashboard** to open the full window. You can change the reopen auto-refresh interval (default: **3 hours**) in **Settings → Connection**.
+First launch walks through agent discovery and local profile setup. Click the tray icon to view this device's usage, then choose **Inspect** or **Dashboard** to open the full window. You can change the reopen auto-refresh interval (default: **3 hours**) in **Settings → Connection**.
 
 ### Terminal UI & CLI
 
@@ -118,7 +132,7 @@ Cloud sync is off by default. To combine usage across multiple machines, self-ho
 
 ```mermaid
 flowchart LR
-    subgraph DevA["Device A (Mac)"]
+    subgraph DevA["Device A"]
         A_Logs["18 AI Agents<br/>(read-only)"] --> A_DB["Local SQLite"]
         A_DB --> A_UI["Desktop / Widget / TUI"]
     end
@@ -144,8 +158,8 @@ flowchart LR
 Deploy `crates/tokenwhor-server` using the included [Dockerfile](crates/tokenwhor-server/Dockerfile) or [render.yaml](render.yaml). Example platforms include **Render, Vercel, Docker, and Railway**.
 
 Set two required environment variables (see [.env.example](.env.example)):
-- `DATABASE_URL` — PostgreSQL connection string (`sslmode=require`)
-- `OWNER_TOKEN` — Random admin secret (at least 32 characters: `openssl rand -hex 32`)
+- `DATABASE_URL`: PostgreSQL connection string (`sslmode=require`)
+- `OWNER_TOKEN`: Random admin secret (at least 32 characters: `openssl rand -hex 32`)
 
 Schema migrations run automatically on startup. See [crates/tokenwhor-server/README.md](crates/tokenwhor-server/README.md) for all API endpoints and operational limits.
 
@@ -156,7 +170,7 @@ Schema migrations run automatically on startup. See [crates/tokenwhor-server/REA
 TOKENWHOR_OWNER_TOKEN=... tokenwhor-rs cloud pair-code create --url https://your-server.example.com
 
 # On each device you want to connect (or paste the URL + pairing code in Desktop Settings -> Connection):
-TOKENWHOR_PAIRING_CODE=XXXX-XXXX-XXXX tokenwhor-rs cloud enroll --url https://your-server.example.com --name "My Mac"
+TOKENWHOR_PAIRING_CODE=XXXX-XXXX-XXXX tokenwhor-rs cloud enroll --url https://your-server.example.com --name "My Machine"
 ```
 
 Once connected, view combined or per-device usage with `--device all`, `--device this`, or `--device DEVICE_ID` (or the device switcher in Desktop Settings).
@@ -171,8 +185,13 @@ cargo test --locked --workspace
 
 ## Contributing
 
-Contributions and external pull requests are not open right now. You are welcome to use, inspect, and self-host the code under the license below.
+Contributions are welcome! Whether it's a bug fix, a new agent collector, or a UI improvement:
+
+1. Fork the repo and create a branch from `main`.
+2. Make your changes and run the local checks above (`cargo fmt`, `cargo clippy`, `cargo test`).
+3. Use conventional commit messages (for example `feat(harnesses): add reader for ...` or `fix(cli): ...`) — releases and changelogs are generated from commit history via `release-please`.
+4. Open a pull request describing what changed and how you verified it.
 
 ---
 
-[Changelog](CHANGELOG.md) · [MIT License](LICENSE)
+[Changelog](CHANGELOG.md) · [Issues](https://github.com/puri-adityakumar/tokenwhor/issues) · [MIT License](LICENSE)

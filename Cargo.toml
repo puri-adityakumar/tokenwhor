@@ -13,18 +13,18 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-beta.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/puri-adityakumar/tokenwhor"
 
 [workspace.dependencies]
-tokenwhor-app = { path = "crates/tokenwhor-app", version = "=0.1.0-beta.1" }
-tokenwhor-core = { path = "crates/tokenwhor-core", version = "=0.1.0-beta.1" }
-tokenwhor-harnesses = { path = "crates/tokenwhor-harnesses", version = "=0.1.0-beta.1" }
-tokenwhor-store = { path = "crates/tokenwhor-store", version = "=0.1.0-beta.1" }
-tokenwhor-sync = { path = "crates/tokenwhor-sync", version = "=0.1.0-beta.1" }
+tokenwhor-app = { path = "crates/tokenwhor-app" }
+tokenwhor-core = { path = "crates/tokenwhor-core" }
+tokenwhor-harnesses = { path = "crates/tokenwhor-harnesses" }
+tokenwhor-store = { path = "crates/tokenwhor-store" }
+tokenwhor-sync = { path = "crates/tokenwhor-sync" }
 
 # Shared dependency versions live here so member crates inherit with
 # `workspace = true` and later phases never churn versions per crate.

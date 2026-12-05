@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-Tokenwhor is a local-first Rust workspace (Edition 2024, MSRV 1.89) that tracks token usage and cost across 18 AI coding harnesses via a macOS GPUI desktop/menu-bar app (`tokenwhor-desktop`), a Ratatui TUI/CLI (`tokenwhor-cli`), and an optional PostgreSQL sync server (`tokenwhor-server`).
+Tokenwhor is a local-first Rust workspace (Edition 2024, MSRV 1.89) that tracks token usage and cost across 18 AI coding harnesses via a native GPUI desktop/tray app (`tokenwhor-desktop`), a Ratatui TUI/CLI (`tokenwhor-cli`), and an optional PostgreSQL sync server (`tokenwhor-server`).
 
 ## Commands
 
@@ -22,15 +22,16 @@ cargo test --locked --workspace
 
 ## Workspace Rules
 
-- `Cargo.toml` sets `default-members = ["crates/tokenwhor-cli"]`; pass `--workspace` for full-repo builds, lints, and tests.
-- `tokenwhor-desktop` is macOS-only; non-macOS targets compile a stub `main` so Linux CI passes.
+- `Cargo.toml` sets `default-members = ["crates/tokenwhor-cli"]`; pass `--workspace` for full-repo checks and tests.
+- `tokenwhor-desktop` targets macOS, Linux, and Windows (Linux builds require the Wayland/X11/fontconfig dev libs listed in `.github/workflows/ci.yml`; Windows requires `fxc.exe` from the Windows SDK).
 - Harness collectors (`crates/tokenwhor-harnesses`) execute read-only inside timed child subprocesses (`--collect <id>`); never mutate agent logs or databases.
 - When making a major change to either the GPUI desktop UI (`crates/tokenwhor-desktop`) or the Ratatui TUI (`crates/tokenwhor-cli/src/tui`), suggest the corresponding change for the other UI and leave that decision to the user.
 
-## Pre-Commit & Git
+## Pre-Commit, Git & Releases
 
 - Run `fmt`, `clippy`, and `test` before committing; fix all failures before finishing.
-- Use single-line conventional commits: `<type>(<scope>): <description>`, with no body or trailers.
+- Use single-line conventional commits (`<type>(<scope>): <description>`), with no body or trailers.
+- Releases are automated by `release-please` (`.github/workflows/release.yml`, `release-please-config.json`): `feat:`/`fix:` commits open/update a Release PR that bumps `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md`, and merging it tags and builds macOS, Linux, and Windows release archives. Do not bump versions manually.
 
 ## Security & Privacy
 
