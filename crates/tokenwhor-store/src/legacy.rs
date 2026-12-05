@@ -150,13 +150,18 @@ pub fn import_into(db: &crate::HistoryDb, path: &Path) -> Result<ImportOutcome, 
     })
 }
 
-/// One import bucket as the `HarnessResult` the merge consumes (TS
-/// import.ts:56: not installed, no data path, coverage `missing`, counts
-/// zeroed — the stored rows are the whole story, normalization would invent
-/// facts about a source that was never scanned).
-fn import_result(id: String, bucket: ImportBucket) -> HarnessResult {
+/// Convert stored rows using the bucket ID as their harness identity.
+/// An import has no live data path or scan coverage.
+pub fn import_result(id: String, mut bucket: ImportBucket) -> HarnessResult {
+    let harness = HarnessId(id.clone());
+    for session in &mut bucket.sessions {
+        session.harness = harness.clone();
+    }
+    for quota in &mut bucket.quotas {
+        quota.harness = harness.clone();
+    }
     HarnessResult {
-        id: HarnessId(id.clone()),
+        id: harness,
         name: id,
         data_path: String::new(),
         installed: false,

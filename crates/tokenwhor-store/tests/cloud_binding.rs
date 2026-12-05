@@ -122,3 +122,48 @@ fn reset_and_config_file_replacement_invalidate_existing_handles() {
         Err(StoreError::CloudBindingChanged)
     ));
 }
+
+#[test]
+fn failed_sqlite_commit_preserves_the_reviewed_credential_on_rotation_and_disconnect() {
+    let directory = TempDir::new("cloud-commit-busy");
+    let path = directory.path().join("history.sqlite");
+    let db = HistoryDb::open(&path).unwrap();
+    let previous = config("legacy");
+    save_config(directory.path(), &previous).unwrap();
+    // Simulate a pre-upgrade installation without a recorded credential hash.
+    db.bind_cloud(&previous.url, &previous.device_id).unwrap();
+    db.apply_pull(&pull(1, "legacy roster")).unwrap();
+    let replacement = CloudConfig {
+        token: "replacement".into(),
+        ..previous.clone()
+    };
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader
+        .execute_batch("begin; select * from sync_meta;")
+        .unwrap();
+
+    assert!(
+        db.enroll_cloud(directory.path(), replacement.clone())
+            .is_err()
+    );
+    assert_eq!(
+        tokenwhor_sync::client::load_config(directory.path()).unwrap(),
+        Some(previous.clone())
+    );
+    assert!(db.disable_cloud(directory.path()).is_err());
+    assert_eq!(
+        tokenwhor_sync::client::load_config(directory.path()).unwrap(),
+        Some(previous)
+    );
+    reader.execute_batch("rollback").unwrap();
+
+    let cloud = db.enroll_cloud(directory.path(), replacement).unwrap();
+    assert!(cloud.cache().unwrap().remote_sessions.is_empty());
+    assert_eq!(cloud.pull_cursor().unwrap(), 0);
+    db.disable_cloud(directory.path()).unwrap();
+    assert!(
+        tokenwhor_sync::client::load_config(directory.path())
+            .unwrap()
+            .is_none()
+    );
+}

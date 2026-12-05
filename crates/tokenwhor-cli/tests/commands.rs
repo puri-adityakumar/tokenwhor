@@ -37,7 +37,7 @@ fn bin() -> Command {
 /// A one-session qwen backup in the TS `BackupFile` shape.
 fn backup_fixture(path: &std::path::Path) {
     let session = serde_json::json!({
-        "id": "s1", "harness": "qwen", "name": "fixture", "project": "/work",
+        "id": "s1", "harness": "old-qwen-id", "name": "fixture", "project": "/work",
         "model": "gpt-5", "startedAt": 1_700_000_000_000i64, "lastActiveAt": 1_700_000_000_000i64,
         "tokens": { "input": 100, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0 },
         "costUsd": null, "costSource": "unknown",
@@ -49,7 +49,13 @@ fn backup_fixture(path: &std::path::Path) {
     });
     let backup = serde_json::json!({
         "version": 1, "deviceId": "tw_test", "exportedAt": "2026-10-26T00:00:00.000Z",
-        "harnesses": { "qwen": { "sessions": [["qwen|s1", { "session": session, "observedAt": 1 }]], "quotas": [] } }
+        "harnesses": { "qwen": {
+            "sessions": [["qwen|s1", { "session": session, "observedAt": 1 }]],
+            "quotas": [["fixture-quota", {
+                "quota": {"harness": "old-qwen-id", "scope": "session", "unit": "tokens", "limit": 200, "observedAt": 1, "source": "recorded"},
+                "observedAt": 1
+            }]]
+        } }
     });
     std::fs::write(path, serde_json::to_string(&backup).unwrap()).unwrap();
 }
@@ -73,10 +79,10 @@ fn import_copies_a_backup_into_the_local_store() {
         "{stdout}"
     );
     assert!(stdout.contains(&format!("source kept untouched: {}", fixture.display())));
-    assert!(
-        data.0.join("history-v2.sqlite").exists(),
-        "the local store was written"
-    );
+    let db = tokenwhor_store::HistoryDb::open(&data.0.join("history-v2.sqlite")).unwrap();
+    let saved = db.read_state("qwen").unwrap();
+    assert_eq!(saved.sessions[0].session.harness.as_str(), "qwen");
+    assert_eq!(saved.quotas[0].quota.harness.as_str(), "qwen");
     // the source is read-only to the import: byte-identical after
     let before = std::fs::read(&fixture).unwrap();
     let _ = bin()
@@ -103,6 +109,51 @@ fn import_names_a_missing_source_and_exits_2() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("tokenwhor: nothing to import at "));
+}
+
+#[test]
+fn import_rejects_unknown_options_and_extra_paths_without_opening_the_store() {
+    let home = TempDir::new("import-arguments");
+    let fixture = home.0.join("backup.json");
+    backup_fixture(&fixture);
+    for args in [
+        vec!["--oops"],
+        vec![fixture.to_str().unwrap(), "extra.json"],
+    ] {
+        let out = isolated_cli(&home.0)
+            .env("TOKENWHOR_DATA_DIR", &home.0)
+            .arg("import")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!home.0.join("history-v2.sqlite").exists());
+    }
+}
+
+#[test]
+fn reports_use_saved_sources_unless_the_cli_overrides_them() {
+    let home = TempDir::new("saved-sources");
+    std::fs::write(
+        home.0.join("profile.json"),
+        r#"{"device":"Fixture","sources":[]}"#,
+    )
+    .unwrap();
+    for (args, harness_count) in [(vec![], 0), (vec!["--sources", "qwen"], 1)] {
+        let out = isolated_cli(&home.0)
+            .env("TOKENWHOR_DATA_DIR", &home.0)
+            .args(["--json", "--no-history"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["harnesses"].as_array().unwrap().len(), harness_count);
+    }
 }
 
 #[test]
@@ -134,8 +185,144 @@ fn sync_refuses_a_partial_sources_filter() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "tokenwhor: sync always covers every harness, so the published totals are not partial\n"
+        "tokenwhor: sync uses saved source settings and includes all retained history\n"
     );
+}
+
+#[test]
+fn sync_scans_the_saved_sources_and_summarizes_history_from_disabled_agents() {
+    let home = TempDir::new("sync-saved-sources");
+    let data = TempDir::new("sync-saved-history");
+    let fixture = data.0.join("import.json");
+    backup_fixture(&fixture);
+    let command = || {
+        let mut command = isolated_cli(&home.0);
+        command.env("TOKENWHOR_DATA_DIR", &data.0);
+        command
+    };
+    assert!(
+        command()
+            .arg("import")
+            .arg(&fixture)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let codex = home.0.join(".codex/sessions");
+    std::fs::create_dir_all(&codex).unwrap();
+    let logs: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/source-files.json")).unwrap();
+    let lines = logs["jsonl"][".codex/sessions/s.jsonl"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(codex.join("s.jsonl"), lines).unwrap();
+
+    let db = tokenwhor_store::HistoryDb::open(&data.0.join("history-v2.sqlite")).unwrap();
+    for (sources, expected) in [(vec![], 1), (vec!["codex"], 2), (vec![], 2)] {
+        let profile = serde_json::json!({"device":"Fixture","sources":sources});
+        std::fs::write(data.0.join("profile.json"), profile.to_string()).unwrap();
+        let output = command().args(["sync", "--offline"]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let saved = db.read_summary().unwrap().unwrap().summary;
+        assert_eq!(saved.sessions, expected);
+        assert_eq!(saved.tokens, i64::try_from(expected).unwrap() * 100);
+        let backup = tokenwhor_store::read_backup_file(&data.0.join("backup/local.json")).unwrap();
+        assert_eq!(
+            backup
+                .values()
+                .map(|state| state.sessions.len())
+                .sum::<usize>(),
+            saved.sessions
+        );
+        assert_eq!(backup["qwen"].quotas.len(), 1);
+    }
+}
+
+#[test]
+fn cloud_enroll_keeps_the_previous_credentials_when_cache_reset_fails() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let home = TempDir::new("failed-reset-home");
+    let data = TempDir::new("failed-reset-data");
+    let path = data.0.join("history-v2.sqlite");
+    let db = tokenwhor_store::HistoryDb::open(&path).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE sync_devices")
+        .unwrap();
+    std::fs::write(
+        data.0.join("profile.json"),
+        r#"{"device":"Fixture","sources":[]}"#,
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let old_config = tokenwhor_sync::client::CloudConfig {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        token: "old-test-token".into(),
+        device_id: db.device_id().unwrap(),
+    };
+    tokenwhor_sync::client::save_config(&data.0, &old_config).unwrap();
+    let response = serde_json::json!({
+        "protocolVersion": 1,
+        "device": {"id": old_config.device_id, "name": "Fixture", "revoked": false},
+        "token": "new-test-token"
+    })
+    .to_string();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/enroll "));
+        while line != "\r\n" {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+        }
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+            response.len()
+        )
+        .unwrap();
+    });
+    let result = isolated_cli(&home.0)
+        .env("TOKENWHOR_DATA_DIR", &data.0)
+        .env("TOKENWHOR_OWNER_TOKEN", "owner-test-token")
+        .args([
+            "cloud",
+            "enroll",
+            "--url",
+            &old_config.url,
+            "--name",
+            "Fixture",
+        ])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&result.stderr).contains("no such table: sync_devices"));
+    assert!(result.status.code() == Some(1));
+    assert_eq!(
+        tokenwhor_sync::client::load_config(&data.0).unwrap(),
+        Some(old_config)
+    );
+    server.join().unwrap();
 }
 
 #[test]

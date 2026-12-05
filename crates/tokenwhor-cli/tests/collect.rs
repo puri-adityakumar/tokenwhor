@@ -440,3 +440,30 @@ fn collector_paths_keep_legacy_locations_and_explicit_overrides() {
         goose_root.join("data/sessions/sessions.db")
     );
 }
+
+#[test]
+fn saved_custom_codex_directory_reaches_the_isolated_collector() {
+    let home = TempDir::new("onboarding");
+    let folder = home.0.join("my-usage");
+    std::fs::create_dir(&folder).unwrap();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/source-files.json")).unwrap();
+    let lines = fixture["jsonl"][".codex/sessions/s.jsonl"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(folder.join("session.jsonl"), lines).unwrap();
+    let profile = serde_json::json!({"device":"Fixture","username":"","photo":"","sources":["codex"],"paths":{"codex":folder}});
+    std::fs::write(home.0.join("profile.json"), profile.to_string()).unwrap();
+    let output = isolated_cli(&home.0)
+        .env("TOKENWHOR_DATA_DIR", &home.0)
+        .args(["--json", "--sources", "codex", "--no-history", "--offline"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["totals"]["tokens"]["total"], 100);
+}

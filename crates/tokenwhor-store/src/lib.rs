@@ -174,7 +174,21 @@ pub fn history_db_path() -> PathBuf {
 /// The old local database; only `import` reads it now (TS `historyPath`,
 /// history.ts:9).
 pub fn legacy_history_path() -> PathBuf {
-    data_dir().join("history.sqlite")
+    let local = data_dir().join("history.sqlite");
+    if local.is_file() || std::env::var_os("TOKENWHOR_DATA_DIR").is_some() {
+        return local;
+    }
+    let old_base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|p| PathBuf::from(p).join(".local/share"))
+        });
+    old_base
+        .map(|p| p.join("tokenwhor/history.sqlite"))
+        .filter(|p| p.is_file())
+        .unwrap_or(local)
 }
 
 #[cfg(unix)]
@@ -402,7 +416,13 @@ impl HistoryDb {
 
     /// Publish a replacement enrollment and invalidate any running refreshes.
     pub fn enroll_cloud(&self, data_dir: &Path, config: CloudConfig) -> Result<BoundCloud<'_>> {
-        self.attach_cloud(self.cloud_transaction()?, data_dir, config, true)
+        // Invalidate the old cache durably before publishing a rotated token.
+        // This also covers upgrades whose stored binding has no credential hash.
+        self.attach_cloud(self.cloud_transaction()?, data_dir, config.clone(), true)?;
+        let tx = self.cloud_transaction()?;
+        client::save_config(data_dir, &config).map_err(StoreError::CloudConfig)?;
+        // A concurrent reader could have reopened the old config between transactions.
+        self.attach_cloud(tx, data_dir, config, false)
     }
 
     fn attach_cloud(
@@ -418,9 +438,6 @@ impl HistoryDb {
             .collect();
         sync_store::bind_cloud(&tx, &config.url, &config.device_id, Some(&hash), replace)?;
         let generation = sync_store::cloud_generation(&tx)?;
-        if replace {
-            client::save_config(data_dir, &config).map_err(StoreError::CloudConfig)?;
-        }
         tx.commit()?;
         Ok(BoundCloud {
             db: self,
@@ -431,10 +448,8 @@ impl HistoryDb {
     }
 
     pub fn disable_cloud(&self, data_dir: &Path) -> Result<()> {
-        let tx = self.cloud_transaction()?;
-        sync_store::clear_cloud_cache(&tx)?;
-        client::remove_config(data_dir).map_err(StoreError::CloudConfig)?;
-        Ok(tx.commit()?)
+        self.reset_cloud_cache()?;
+        client::remove_config(data_dir).map_err(StoreError::CloudConfig)
     }
 
     /// Rebind the cache/outbox for callers managing their own configuration.
@@ -523,6 +538,16 @@ impl HistoryDb {
             return Ok(None);
         }
         Ok(Some(Self::open(path)?))
+    }
+
+    /// Stored agents with retained sessions, including agents excluded from live scans.
+    pub fn retained_session_sources(&self) -> Result<Vec<HarnessId>> {
+        let mut stmt = self
+            .conn
+            .prepare("select distinct harness from sessions order by harness")?;
+        Ok(stmt
+            .query_map([], |row| Ok(HarnessId::new(&row.get::<_, String>(0)?)))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Everything this store holds, grouped by harness: two queries however
@@ -615,6 +640,67 @@ impl HistoryDb {
                 Err(err)
             }
         }
+    }
+
+    /// Merge a scheduled scan and prepare its local summary and backup from
+    /// one SQLite snapshot. The inner result reports an error preparing the
+    /// summary or backup after the history and outbox were saved.
+    pub fn merge_for_sync(
+        &self,
+        results: Vec<HarnessResult>,
+    ) -> Result<Result<(DeviceSummary, BackupFile)>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let merged = self.merge_all_in_transaction(results, true)?;
+        let reports = self.export_backup(backup::iso_now()).and_then(|backup| {
+            let summary = self.write_sync_summary(merged, &backup)?;
+            Ok((summary, backup))
+        });
+        tx.commit()?;
+        Ok(reports)
+    }
+
+    fn write_sync_summary(
+        &self,
+        mut sources: Vec<HarnessResult>,
+        backup: &BackupFile,
+    ) -> Result<DeviceSummary> {
+        // Keep the enabled scans' diagnostics and use the exported SQLite
+        // rows for every source's totals, including sources seen only in history.
+        let mut retained: BTreeMap<_, _> = backup
+            .harnesses
+            .iter()
+            .map(|(id, state)| (id.as_str(), state))
+            .collect();
+        let sessions = |state: &BackupHarnessState| {
+            state
+                .sessions
+                .iter()
+                .map(|(_, row)| row.session.clone())
+                .collect()
+        };
+        for source in &mut sources {
+            source.sessions = retained
+                .remove(source.id.as_str())
+                .map_or_else(Vec::new, sessions);
+        }
+        sources.extend(
+            retained
+                .into_iter()
+                .filter(|(_, state)| !state.sessions.is_empty())
+                .map(|(id, state)| HarnessResult {
+                    id: HarnessId::new(id),
+                    name: id.to_string(),
+                    installed: false,
+                    data_path: String::new(),
+                    sessions: sessions(state),
+                    error: None,
+                    coverage: None,
+                    quotas: None,
+                }),
+        );
+        let summary = tokenwhor_core::summary::summarize(&sources, now_ms());
+        self.write_summary(&summary)?;
+        Ok(summary)
     }
 
     fn merge_all_in_transaction(
@@ -790,5 +876,92 @@ impl MemoryHistory {
 impl Default for MemoryHistory {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_support;
+
+#[cfg(test)]
+mod scheduled_sync_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use tokenwhor_core::testing::{r, s};
+
+    #[test]
+    fn scheduled_sync_includes_a_new_disabled_source_imported_while_it_waits() {
+        let dir = test_support::TempDir::new("scheduled-sync");
+        let path = dir.path().join("history.sqlite");
+        let mut sync = HistoryDb::open(&path).unwrap();
+        let importer = HistoryDb::open(&path).unwrap();
+        let import_tx =
+            Transaction::new_unchecked(&importer.conn, TransactionBehavior::Immediate).unwrap();
+        let imported = legacy::import_result(
+            "qwen".into(),
+            ImportBucket {
+                sessions: vec![s(150)],
+                at: 2000,
+                ..Default::default()
+            },
+        );
+        importer
+            .merge_all_in_transaction(vec![imported], true)
+            .unwrap();
+        assert!(sync.retained_session_sources().unwrap().is_empty());
+
+        // Release the import after sync has tried to start its transaction.
+        let timeout = Duration::from_secs(5);
+        let (waiting, blocked) = mpsc::channel();
+        let (committed, resume) = mpsc::channel();
+        sync.conn
+            .busy_handler(Some(move |_| {
+                waiting.send(()).is_ok() && resume.recv_timeout(timeout).is_ok()
+            }))
+            .unwrap();
+        let job = std::thread::spawn(move || {
+            let mut failed_scan = r(vec![], "claude");
+            failed_scan.coverage.as_mut().unwrap().status = CoverageStatus::Timeout;
+            sync.merge_for_sync(vec![r(vec![s(100)], "codex"), failed_scan])
+                .unwrap()
+                .unwrap()
+        });
+        blocked.recv_timeout(timeout).unwrap();
+        import_tx.commit().unwrap();
+        committed.send(()).unwrap();
+
+        let (summary, backup) = job.join().unwrap();
+        assert_eq!(summary.sessions, 2);
+        assert_eq!(summary.tokens, 250);
+        assert_eq!(summary.harnesses_failed, 1);
+        assert_eq!(summary.by_harness[0].id.as_str(), "qwen");
+        assert_eq!(summary.by_harness[0].tokens, 150);
+        assert_eq!(importer.read_summary().unwrap().unwrap().summary, summary);
+        assert_eq!(
+            importer.export_backup(backup.exported_at.clone()).unwrap(),
+            backup
+        );
+        assert!(
+            !importer
+                .last_successful_scans()
+                .unwrap()
+                .contains_key(&HarnessId::new("qwen"))
+        );
+        assert_eq!(importer.pending_change_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn scheduled_sync_preserves_merged_history_when_writing_the_summary_fails() {
+        let db = HistoryDb::open_in_memory().unwrap();
+        db.conn.execute_batch("DROP TABLE summary").unwrap();
+
+        let error = db
+            .merge_for_sync(vec![r(vec![s(100)], "codex")])
+            .unwrap()
+            .unwrap_err();
+
+        assert!(error.to_string().contains("no such table: summary"));
+        assert_eq!(db.read_state("codex").unwrap().sessions.len(), 1);
+        assert_eq!(db.pending_change_count().unwrap(), 1);
     }
 }

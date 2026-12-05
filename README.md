@@ -105,3 +105,11 @@ The fixture suite covers all 18 collectors. CI also runs the sync contract
 against a disposable PostgreSQL database.
 
 [Changelog](CHANGELOG.md) · [GitHub issues](https://github.com/puri-adityakumar/tokenwhor/issues) · [MIT license](LICENSE)
+
+### First launch and local macOS installation
+
+Run `./scripts/install-macos.sh` from this checkout to build, ad-hoc sign and install `~/Applications/Tokenwhor.app`. Open the app from Finder or run `open ~/Applications/Tokenwhor.app`.
+
+The desktop app and plain interactive `tokenwhor-rs` guide you through storage, agent discovery and your local profile. To recover a missing source, choose **Add or locate an agent** and supply the agent’s data file or folder. A detected location can have no sessions yet. If earlier local history is present, the Profile step offers to import it. Review your choices before saving or enrolling.
+
+Reopen setup through **Settings** on desktop, **F2** in the terminal dashboard, or `tokenwhor-rs --setup`. Explicit viewer flags, noninteractive reports, subcommands and the menu-bar widget keep their direct entry points.

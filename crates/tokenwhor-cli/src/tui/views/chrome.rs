@@ -55,6 +55,7 @@ pub fn sidebar_lines(
     tab: &str,
     failed: usize,
     live_only: bool,
+    profile: Option<&str>,
 ) -> Vec<Line<'static>> {
     let w = SIDEBAR_INNER;
     let mut out = vec![Line::from(wordmark(theme)), Line::default()];
@@ -84,6 +85,10 @@ pub fn sidebar_lines(
         },
         theme.style(Role::Muted),
     ));
+    if let Some(label) = profile {
+        out.push(Line::styled(fit(label, w), theme.style(Role::Muted)));
+        out.push(Line::styled(" F2 Settings", theme.style(Role::Dim)));
+    }
     if failed > 0 {
         out.push(Line::default());
         out.push(Line::styled(
@@ -186,7 +191,7 @@ pub fn compact_header(
 
 /// `?` — the full key reference (HelpOverlay.tsx), drawn as a bordered panel
 pub fn help_lines(width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    const KEYS: [(&str, &str); 20] = [
+    const KEYS: [(&str, &str); 22] = [
         (
             "1-9 / tab / [ ]",
             "switch view ([ ] picks the graph inside graphs)",
@@ -211,6 +216,8 @@ pub fn help_lines(width: usize, theme: &Theme) -> Vec<Line<'static>> {
         ("w", "toggle watch (30s auto-refresh)"),
         ("a", "toggle all / active-only harnesses"),
         ("t", "cycle theme: champagne / braun, dark / light"),
+        ("F2", "device settings and setup"),
+        ("d", "this / all devices when connected"),
         ("?", "close this help"),
         ("q / ctrl+c", "quit"),
     ];

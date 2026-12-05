@@ -11,8 +11,7 @@ use gpui::{
 };
 use std::rc::Rc;
 use tokenwhor_app::dashboard::{
-    Graph, HarnessRow, MARK, Metric, Pattern, Plot, Raster, VIEWS, WEEK, emblem, known_cost,
-    series_inks,
+    Graph, HarnessRow, Metric, Pattern, Plot, Raster, VIEWS, WEEK, emblem, known_cost, series_inks,
 };
 use tokenwhor_core::format::{fmt_number, fmt_tokens};
 use tokenwhor_core::types::HarnessId;
@@ -72,13 +71,22 @@ impl Palette {
     }
 }
 
+mod settings;
+mod setup;
+use tokenwhor_app::onboarding::{Preferences, Wizard};
 pub struct Dashboard {
+    setup: Option<Wizard>,
+    saving_setup: Option<&'static str>,
+    setup_index: usize,
+    inspected_device: Option<String>,
+    pub profile: Option<Preferences>,
     usage: Entity<Usage>,
     _subscriptions: Vec<Subscription>,
     #[cfg(target_os = "macos")]
     _outside: Option<(OutsideClick, gpui::Task<()>)>,
     focus: FocusHandle,
     widget: bool,
+    all_time: bool,
     view: usize,
     day: usize,
     harness: Option<HarnessId>,
@@ -147,9 +155,15 @@ impl Dashboard {
             .unwrap_or_default();
         let pattern = Pattern::startup();
         Self {
+            setup: None,
+            saving_setup: None,
+            setup_index: 0,
+            inspected_device: None,
+            profile: Preferences::load().ok().flatten(),
             usage,
             focus,
             widget,
+            all_time: true,
             theme,
             pattern,
             _subscriptions: subscriptions,
@@ -223,13 +237,30 @@ impl Dashboard {
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let color = self.palette();
+        self.button_with_hover(id, active, (color.chosen, color.accent), cx, f)
+    }
+
+    fn button_with_hover(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        active: bool,
+        hover: (u32, u32),
+        cx: &Context<Self>,
+        f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let color = self.palette();
         div()
             .id(id)
             .cursor_pointer()
+            .when(self.profile.is_some() && self.setup.is_some(), |d| {
+                d.focusable()
+                    .tab_stop(true)
+                    .focus(move |s| s.border_1().border_color(rgb(color.accent)))
+            })
             .when(active, |d| {
                 d.bg(rgb(color.chosen)).text_color(rgb(color.accent))
             })
-            .hover(move |d| d.bg(rgb(color.chosen)).text_color(rgb(color.accent)))
+            .hover(move |d| d.bg(rgb(hover.0)).text_color(rgb(hover.1)))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 f(this, window, cx);
                 cx.notify();
@@ -311,25 +342,7 @@ impl Dashboard {
     }
 
     fn brand(&self) -> Div {
-        let ink = self.palette().inks[0];
-        let mark = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                for (x, y, width, height) in MARK {
-                    paint(
-                        bounds,
-                        x * 0.18,
-                        y * 0.18,
-                        width * 0.18,
-                        height * 0.18,
-                        ink,
-                        window,
-                    );
-                }
-            },
-        )
-        .size(px(18.0))
-        .flex_shrink_0();
+        let mark = setup::step_image(18.0);
         div()
             .flex()
             .gap_2()
@@ -338,10 +351,10 @@ impl Dashboard {
             .font_weight(FontWeight::SEMIBOLD)
             .text_size(px(17.0))
             .child(mark)
-            .child("tokenwhor")
+            .child("Tokenwhor")
     }
 
-    fn sidebar(&self, live_only: bool, cx: &Context<Self>) -> Div {
+    fn sidebar(&self, storage_status: &str, cx: &Context<Self>) -> Div {
         let color = self.palette();
         div()
             .flex()
@@ -403,11 +416,27 @@ impl Dashboard {
                         },
                     )),
             )
-            .child(self.small(if live_only {
-                "Live scan"
-            } else {
-                "Local SQLite"
-            }))
+            .child(self.small(storage_status.to_owned()))
+    }
+
+    fn period_picker(&self, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .gap_1()
+            .children(
+                [("All time", true), ("Last 7 days", false)].map(|(label, all_time)| {
+                    self.control(
+                        label,
+                        label,
+                        self.all_time == all_time,
+                        cx,
+                        move |this, _, _| {
+                            this.all_time = all_time;
+                            this.row = 0;
+                        },
+                    )
+                }),
+            )
     }
 
     fn stats(&self, data: &Data) -> Div {
@@ -644,7 +673,7 @@ impl Dashboard {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(self.section("Daily tokens", inspect))
+                        .child(self.section("Daily tokens · Last 7 days", inspect))
                         .child(self.chart(data, graph, Plot::Stacked, 137.0, cx))
                         .child(self.legend(data, false))
                         .child(self.small(format!(
@@ -888,7 +917,11 @@ impl Dashboard {
                         ("Sessions", row.sessions.to_string()),
                         ("Known cost", known_cost(row.cost, row.partial)),
                     ]))
-                    .child(div().mt_4().child(self.section("Daily tokens", inspect)))
+                    .child(
+                        div()
+                            .mt_4()
+                            .child(self.section("Daily tokens · Last 7 days", inspect)),
+                    )
                     .child(self.chart(
                         data,
                         data.week.graph(Metric::Tokens, Some(i)),
@@ -1163,11 +1196,15 @@ impl Dashboard {
                     .mt_2()
                     .text_color(rgb(color.muted))
                     .text_size(px(10.0))
-                    .child("Quit TokenWhor"),
+                    .child("Quit Tokenwhor"),
             )
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_setup() {
+            self.setup_key(event, window, cx);
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
         if self.widget && key == "escape" {
@@ -1246,12 +1283,33 @@ impl Dashboard {
 }
 
 impl Render for Dashboard {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let color = self.palette();
+        if self.in_setup() {
+            if self.setup.as_mut().is_some_and(|w| w.poll_scan()) {
+                window.request_animation_frame();
+            }
+            return self
+                .setup_view(window.viewport_size().width < px(650.), cx)
+                .into_any_element();
+        }
         let usage = self.usage.read(cx);
-        let data = usage.data.clone();
+        // Graphs, the shareable weekly card and the compact widget have fixed weekly axes.
+        let fixed_week = self.widget || matches!(self.view, 1 | 8);
+        let data = usage
+            .periods
+            .as_ref()
+            .map(|p| p.selected(!fixed_week && self.all_time).clone());
         let error = usage.error.clone();
-        let live_only = usage.live_only;
+        let storage_status = if let Some(data) = data.as_ref().filter(|d| d.paired) {
+            data.sync_status
+        } else if usage.live_only {
+            "Live scan"
+        } else if data.is_some() {
+            "Local storage"
+        } else {
+            "Loading usage…"
+        };
         let page = div()
             .id(("page", self.view))
             .flex_1()
@@ -1280,6 +1338,8 @@ impl Render for Dashboard {
                 )
         } else {
             split()
+                .flex_wrap()
+                .gap_2()
                 .pb_3()
                 .mb_4()
                 .border_b_1()
@@ -1295,9 +1355,48 @@ impl Render for Dashboard {
                         .flex()
                         .items_center()
                         .gap_3()
+                        .flex_wrap()
                         .when_some(data.as_ref(), |d, data| {
-                            d.child(self.small(data.week.label()))
+                            if fixed_week {
+                                d.child(self.small(data.week.label()))
+                            } else {
+                                d.child(self.period_picker(cx))
+                            }
                         })
+                        .when_some(data.as_ref().filter(|d| d.paired), |el, d| {
+                            el.child(self.control(
+                                "device-scope",
+                                d.location.clone(),
+                                false,
+                                cx,
+                                |this, _, cx| {
+                                    this.usage.update(cx, |u, cx| {
+                                        u.options.device = if u.options.device == "all" {
+                                            "this"
+                                        } else {
+                                            "all"
+                                        }
+                                        .into();
+                                        u.restart(this.profile.as_ref(), cx);
+                                    });
+                                },
+                            ))
+                        })
+                        .when_some(self.profile.as_ref(), |d, p| {
+                            d.when(!p.photo.is_empty(), |d| {
+                                d.child(
+                                    gpui::img(std::path::PathBuf::from(&p.photo))
+                                        .size(px(24.0))
+                                        .rounded_full(),
+                                )
+                            })
+                            .child(self.small(p.display_name().to_owned()))
+                        })
+                        .child(
+                            self.control("settings", "Settings", false, cx, |this, _, cx| {
+                                this.start_setup(cx)
+                            }),
+                        )
                         .child(refresh),
                 )
         };
@@ -1310,9 +1409,9 @@ impl Render for Dashboard {
                 8 => self.flex_card(data, cx),
                 _ => self.details(data, cx),
             },
-            None => div().py_3().when(error.is_none(), |d| {
-                d.child(self.small("Reading local usage…"))
-            }),
+            None => div()
+                .py_3()
+                .when(error.is_none(), |d| d.child(self.small("Loading usage…"))),
         };
         let root = div()
             .track_focus(&self.focus)
@@ -1324,7 +1423,7 @@ impl Render for Dashboard {
             .font_family(".SystemUIFont")
             .text_size(px(13.0));
         root.when(self.widget, |d| d.flex_col())
-            .when(!self.widget, |d| d.child(self.sidebar(live_only, cx)))
+            .when(!self.widget, |d| d.child(self.sidebar(storage_status, cx)))
             .child(
                 page.px(if self.widget { px(15.0) } else { px(24.0) })
                     .py_4()
@@ -1351,6 +1450,7 @@ impl Render for Dashboard {
             .when(self.widget, |d| {
                 d.child(self.widget_footer(data.as_deref(), cx))
             })
+            .into_any_element()
     }
 }
 

@@ -42,6 +42,13 @@ pub struct Data {
     pub records: [Vec<Record>; 5],
     pub warning: Option<String>,
     pub location: String,
+    pub paired: bool,
+    pub sync_status: &'static str,
+    pub last_sync: String,
+    pub pending: String,
+    pub paired_devices: usize,
+    pub devices: Vec<tokenwhor_app::device_usage::DeviceUsage>,
+    pub sync_error: Option<String>,
 }
 
 fn number(n: i64) -> String {
@@ -66,14 +73,18 @@ fn basis(source: CostSource) -> String {
 }
 
 impl Data {
-    fn new(snapshot: StatsSnapshot) -> Self {
+    fn new(
+        snapshot: &StatsSnapshot,
+        recent: &StatsSnapshot,
+        devices: Vec<tokenwhor_app::device_usage::DeviceUsage>,
+    ) -> Self {
         let agg = &snapshot.aggregate;
         let rows = harness_rows(agg, &snapshot.harnesses);
-        let now = DateTime::parse_from_rfc3339(&snapshot.generated_at).map_or_else(
+        let now = DateTime::parse_from_rfc3339(&recent.generated_at).map_or_else(
             |_| Local::now().timestamp_millis(),
             |at| at.timestamp_millis(),
         );
-        let week = Week::new(agg, &rows, now);
+        let week = Week::new(&recent.aggregate, &rows, now);
         let totals = [
             fmt_tokens(agg.grand_total as f64),
             agg.session_count.to_string(),
@@ -261,15 +272,61 @@ impl Data {
             records: [providers, models, projects, sessions, health],
             warning,
             location,
+            paired: hosted.local_device_id.is_some(),
+            sync_status: match hosted.cloud_state {
+                "synced" => "Server synced",
+                "pending" => "Sync in progress",
+                "offline" => "Offline mode",
+                "offline-cache" => "Showing cached usage",
+                "off" => "Local storage",
+                _ => "Connection error",
+            },
+            last_sync: time(hosted.last_sync_at),
+            pending: hosted
+                .pending_changes
+                .map_or_else(|| "—".into(), |n| n.to_string()),
+            paired_devices: hosted
+                .devices
+                .iter()
+                .filter(|device| !device.revoked)
+                .count(),
+            devices,
+            sync_error: hosted.error.clone(),
+        }
+    }
+}
+
+pub struct UsagePeriods {
+    pub all_time: Arc<Data>,
+    pub last_week: Arc<Data>,
+}
+
+impl UsagePeriods {
+    fn read(service: &mut StatsService) -> Result<Self, String> {
+        let [all_devices, weekly_devices] = service.refresh_device_ranges([None, Some(7)])?;
+        let week = service.query(Some(7))?;
+        let all = service.query(None)?;
+        Ok(Self {
+            all_time: Arc::new(Data::new(&all, &week, all_devices)),
+            last_week: Arc::new(Data::new(&week, &week, weekly_devices)),
+        })
+    }
+
+    pub fn selected(&self, all_time: bool) -> &Arc<Data> {
+        if all_time {
+            &self.all_time
+        } else {
+            &self.last_week
         }
     }
 }
 
 pub struct Usage {
+    pub options: StatsOptions,
     service: Option<StatsService>,
     worker: Option<Task<()>>,
     updated: Option<std::time::Instant>,
-    pub data: Option<Arc<Data>>,
+    pub periods: Option<UsagePeriods>,
     pub error: Option<String>,
     pub live_only: bool,
 }
@@ -278,13 +335,44 @@ impl Usage {
     pub fn new(options: StatsOptions) -> Self {
         let live_only = options.no_history;
         Self {
+            options: options.clone(),
             service: Some(StatsService::new(options)),
             worker: None,
             updated: None,
-            data: None,
+            periods: None,
             error: None,
             live_only,
         }
+    }
+
+    pub fn apply_profile(
+        &mut self,
+        prefs: &tokenwhor_app::onboarding::Preferences,
+        cx: &mut Context<Self>,
+    ) {
+        self.restart(Some(prefs), cx);
+    }
+
+    pub fn reset_remote_device(&mut self) {
+        if !matches!(self.options.device.as_str(), "all" | "this") {
+            self.options.device = "all".into();
+        }
+    }
+
+    pub fn restart(
+        &mut self,
+        prefs: Option<&tokenwhor_app::onboarding::Preferences>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut options = self.options.clone();
+        options.local_sources = prefs.map(|p| p.sources.clone());
+        self.worker.take();
+        self.service = Some(StatsService::new(options));
+        self.periods = None;
+        self.refresh(cx);
+    }
+    pub fn refreshing(&self) -> bool {
+        self.worker.is_some()
     }
 
     pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
@@ -300,10 +388,7 @@ impl Usage {
         self.error = None;
         cx.notify();
         let load = cx.background_executor().spawn(async move {
-            let result = service
-                .refresh()
-                .and_then(|()| service.query(Some(7)))
-                .map(Data::new);
+            let result = UsagePeriods::read(&mut service);
             (service, result)
         });
         self.worker = Some(cx.spawn(async move |entity, cx| {
@@ -312,12 +397,30 @@ impl Usage {
                 state.service = Some(service);
                 state.updated = Some(std::time::Instant::now());
                 match result {
-                    Ok(data) => state.data = Some(Arc::new(data)),
+                    Ok(periods) => state.periods = Some(periods),
                     Err(error) => state.error = Some(error),
                 }
                 state.worker = None;
                 cx.notify();
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_resets_the_remote_selector_and_keeps_local_selection() {
+        let mut usage = Usage::new(StatsOptions {
+            device: "remote-device".into(),
+            ..StatsOptions::default()
+        });
+        usage.reset_remote_device();
+        assert_eq!(usage.options.device, "all");
+        usage.options.device = "this".into();
+        usage.reset_remote_device();
+        assert_eq!(usage.options.device, "this");
     }
 }

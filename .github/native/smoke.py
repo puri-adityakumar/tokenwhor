@@ -64,6 +64,7 @@ def fixture(root):
         "XDG_CONFIG_HOME": str(root / "config"),
         "XDG_DATA_HOME": str(root / "share"),
         "TOKENWHOR_THEME": "champagne-dark",
+        "TOKENWHOR_OFFLINE": "1",
         "TERM": "xterm-256color",
     }
 
@@ -97,12 +98,13 @@ def check_json(binary, env, evidence, timings):
     timings["cli_json_seconds"] = time.perf_counter() - start
 
 
-def check_tui(binary, env, evidence, timings):
+def check_tui(binary, env, evidence, timings, first_launch=False):
+    args = [] if first_launch else SOURCES
     start = time.perf_counter()
     if WINDOWS:
         from winpty import PtyProcess
 
-        terminal = PtyProcess.spawn([str(binary), *SOURCES], env=env, dimensions=(38, 120))
+        terminal = PtyProcess.spawn([str(binary), *args], env=env, dimensions=(38, 120))
 
         def read():
             return terminal.read(4096)
@@ -112,7 +114,7 @@ def check_tui(binary, env, evidence, timings):
         import pexpect
 
         terminal = pexpect.spawn(
-            str(binary), SOURCES, env=env, dimensions=(38, 120), encoding="utf-8",
+            str(binary), args, env=env, dimensions=(38, 120), encoding="utf-8",
         )
         terminal.delaybeforesend = None
 
@@ -163,6 +165,15 @@ def check_tui(binary, env, evidence, timings):
         raise AssertionError(f"TUI {label} did not render {markers}; see {file.name}")
 
     try:
+        if first_launch:
+            expect("welcome", "Get started")
+            send("\r")
+            for label, title in (("storage", "Keep it local"), ("agents", "Add or locate an agent"),
+                                 ("profile", "Review setup")):
+                expect(label, title)
+                send("kk\r")  # Continue/Review immediately precedes Back.
+            expect("review", "Save and open dashboard")
+            send("\r")
         expect("overview", "60.0K tokens", "4 sessions", "Claude Code", "Qwen Code")
         timings["tui_first_data_seconds"] = time.perf_counter() - start
         send("2")
@@ -394,9 +405,9 @@ def children(process):
 
 
 @contextmanager
-def launch(binary, args, env, evidence, label):
+def launch(binary, args, env, evidence, label, *, defaults=SOURCES):
     with (evidence / f"{label}.log").open("wb") as log:
-        process = subprocess.Popen([binary, *SOURCES, *args], env=env, stdout=log, stderr=log)
+        process = subprocess.Popen([binary, *defaults, *args], env=env, stdout=log, stderr=log)
         try:
             yield process
         finally:
@@ -421,33 +432,49 @@ def launch(binary, args, env, evidence, label):
 def check_desktop(binary, env, evidence, timings):
     desktop = Desktop()
     start = time.perf_counter()
+    with launch(binary, [], env, evidence, "first-launch", defaults=[]) as process:
+        check_frame(desktop, process, "Tokenwhor", "desktop-welcome", evidence, "See token usage")
+        desktop.key("{ENTER}" if WINDOWS else "Return")
+        for label, title in (("storage", "Keep it local"), ("agents", "Which agents"),
+                             ("profile", "Make this device yours")):
+            check_frame(desktop, process, "Tokenwhor", f"desktop-{label}", evidence, title)
+            desktop.key("{UP}" if WINDOWS else "Up")
+            desktop.key("{UP}" if WINDOWS else "Up")
+            desktop.key("{ENTER}" if WINDOWS else "Return")
+        check_frame(desktop, process, "Tokenwhor", "desktop-review", evidence, "Review your setup")
+        desktop.key("{ENTER}" if WINDOWS else "Return")
+        settings = check_frame(desktop, process, "Tokenwhor", "desktop-saved", evidence,
+                               "Top harnesses", "60.0K", click="Settings")
+        desktop.click(settings)
+        check_frame(desktop, process, "Tokenwhor", "desktop-settings", evidence,
+                    "Connection", "Agents", "Profile")
     with launch(binary, [], env, evidence, "desktop") as process:
-        check_frame(desktop, process, "TokenWhor", "desktop-overview", evidence,
+        check_frame(desktop, process, "Tokenwhor", "desktop-overview", evidence,
                     "Top harnesses", "Claude Code", "Qwen Code", "60.0K")
         timings["desktop_first_data_seconds"] = time.perf_counter() - start
         desktop.key("2")
-        check_frame(desktop, process, "TokenWhor", "desktop-graphs", evidence,
+        check_frame(desktop, process, "Tokenwhor", "desktop-graphs", evidence,
                     "All harnesses", "Peak", "42.0K")
         desktop.key("m")
-        check_frame(desktop, process, "TokenWhor", "desktop-graphs-sessions", evidence,
+        check_frame(desktop, process, "Tokenwhor", "desktop-graphs-sessions", evidence,
                     "Daily mean", "7-day total 4", "Columns")
 
     with launch(binary, ["--menu-bar"], env, evidence, "tray") as process:
-        icon = wait_for("TokenWhor notification icon", lambda: desktop.tray_icon(evidence), process)
+        icon = wait_for("Tokenwhor notification icon", lambda: desktop.tray_icon(evidence), process)
         start = time.perf_counter()
         desktop.click(icon)
-        qwen = check_frame(desktop, process, "TokenWhor Widget", "widget", evidence,
+        qwen = check_frame(desktop, process, "Tokenwhor Widget", "widget", evidence,
                            "Today", "42.0K tokens", "Last 7 days", "Qwen Code",
                            click="Qwen Code")
         timings["widget_click_to_data_seconds"] = time.perf_counter() - start
         desktop.click(qwen)
-        inspect = check_frame(desktop, process, "TokenWhor Widget", "widget-selection", evidence,
+        inspect = check_frame(desktop, process, "Tokenwhor Widget", "widget-selection", evidence,
                               "Inspect Qwen Code", click="Inspect Qwen Code")
         start = time.perf_counter()
         desktop.click(inspect)
-        check_frame(desktop, process, "TokenWhor", "widget-handoff", evidence,
+        check_frame(desktop, process, "Tokenwhor", "widget-handoff", evidence,
                     "Local harnesses", "Selected harness", "Qwen Code", "11,000")
-        assert desktop.window(process, "TokenWhor Widget") is None, "Widget survived handoff"
+        assert desktop.window(process, "Tokenwhor Widget") is None, "Widget survived handoff"
         timings["widget_handoff_seconds"] = time.perf_counter() - start
 
 
@@ -467,6 +494,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix="tokenwhor-native-") as temp:
             env = fixture(Path(temp))
             check_json(cli, env, evidence, timings)
+            with tempfile.TemporaryDirectory(prefix="tokenwhor-onboard-") as tui_home:
+                check_tui(cli, fixture(Path(tui_home)), evidence, timings, first_launch=True)
             check_tui(cli, env, evidence, timings)
             if not args.tui_only:
                 if not shutil.which("tesseract"):

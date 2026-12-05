@@ -1,10 +1,11 @@
 //! Load a scan once, then project it into one or more date ranges.
 
+use chrono::{Days, Local, TimeZone};
 use tokenwhor_core::aggregate::{aggregate, clip_sessions_to_range, sessions_since};
 use tokenwhor_core::types::{HarnessId, HarnessResult, SessionUsage};
 use tokenwhor_store::backup::iso_now;
 
-use crate::load::{HostedInfo, LoadedHistory, SourceHealth, load_with_history};
+use crate::load::{HostedInfo, LoadedHistory, SourceHealth, load_for_view};
 use crate::stats::{FlexStats, compute_stats};
 
 /// Usage, range-specific totals, and history status for one view.
@@ -95,6 +96,16 @@ pub fn snapshot_from_harnesses(
 
 /// Clip flattened observations to a viewer's active range.
 pub fn sessions_for_range(all: &[SessionUsage], days: u64, now_ms: i64) -> Vec<SessionUsage> {
+    let Some(today) = Local.timestamp_millis_opt(now_ms).single() else {
+        return all.to_vec();
+    };
+    if today
+        .date_naive()
+        .checked_sub_days(Days::new(days.saturating_sub(1)))
+        .is_none()
+    {
+        return all.to_vec();
+    }
     clip_sessions_to_range(
         &sessions_since(all, days as i64, now_ms),
         days as i64,
@@ -106,6 +117,8 @@ pub fn sessions_for_range(all: &[SessionUsage], days: u64, now_ms: i64) -> Vec<S
 #[derive(Debug, Clone, Default)]
 pub struct StatsOptions {
     pub only: Option<Vec<HarnessId>>,
+    /// Agents enabled on this installation. Remote devices have their own selections.
+    pub local_sources: Option<Vec<HarnessId>>,
     pub offline: bool,
     pub no_history: bool,
     pub device: String,
@@ -120,13 +133,7 @@ struct Scan {
 
 impl Scan {
     fn read(options: &StatsOptions) -> Result<Self, String> {
-        let loaded = load_with_history(
-            options.only.as_deref(),
-            options.offline,
-            options.no_history,
-            options.scan_timeout_ms,
-            &options.device,
-        )?;
+        let loaded = load_for_view(options)?;
         Ok(Self {
             loaded,
             scanned_at: tokenwhor_core::normalize::now_ms(),
@@ -172,13 +179,53 @@ impl StatsService {
 
     /// Replace the observations after a successful scan, retaining the last scan on error.
     pub fn refresh(&mut self) -> Result<(), String> {
-        let mut scan = Scan::read(&self.options)?;
+        let scan = Scan::read(&self.options)?;
+        self.replace_scan(scan);
+        Ok(())
+    }
+
+    /// Refresh once and summarize every installation from the same observations.
+    pub fn refresh_with_devices(
+        &mut self,
+        days: u64,
+    ) -> Result<Vec<crate::device_usage::DeviceUsage>, String> {
+        let [devices] = self.refresh_device_ranges([Some(days)])?;
+        Ok(devices)
+    }
+
+    /// Compute requested settings ranges from one scan and one cloud pull.
+    pub fn refresh_device_ranges<const N: usize>(
+        &mut self,
+        ranges: [Option<u64>; N],
+    ) -> Result<[Vec<crate::device_usage::DeviceUsage>; N], String> {
+        if ranges.contains(&Some(0)) {
+            return Err("Days must be a positive integer".into());
+        }
+        let scanned_at = tokenwhor_core::normalize::now_ms();
+        let mut devices = std::array::from_fn(|_| Vec::new());
+        let loaded =
+            crate::load::load_observing_devices(&self.options, |local, remote, hosted| {
+                devices = ranges.map(|days| {
+                    crate::device_usage::summarize(
+                        local,
+                        remote,
+                        hosted,
+                        self.options.only.as_deref(),
+                        days,
+                        scanned_at,
+                    )
+                });
+            })?;
+        self.replace_scan(Scan { loaded, scanned_at });
+        Ok(devices)
+    }
+
+    fn replace_scan(&mut self, mut scan: Scan) {
         if let Some(previous) = &self.current {
             scan.loaded
                 .keep_previous_scan_times(&previous.loaded.source_health);
         }
         self.current = Some(scan);
-        Ok(())
     }
 }
 
@@ -186,6 +233,13 @@ impl StatsService {
 mod tests {
     use super::*;
     use tokenwhor_core::testing::{r, s};
+
+    #[test]
+    fn ranges_beyond_the_calendar_include_all_observations() {
+        let now = tokenwhor_core::normalize::now_ms();
+        let sessions = vec![s(100)];
+        assert_eq!(sessions_for_range(&sessions, u64::MAX, now), sessions);
+    }
 
     #[test]
     fn query_reuses_observations_until_the_next_refresh() {

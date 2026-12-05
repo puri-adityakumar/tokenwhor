@@ -415,7 +415,8 @@ fn no_caveat_when_every_reader_worked() {
 #[test]
 fn the_theme_switches_change_the_rendered_palette() {
     // The Overview title uses the current theme accent.
-    let champagne = app_at(3, false);
+    let mut champagne = app_at(3, false);
+    champagne.theme_id = "champagne-dark";
     let mut braun = app_at(3, false);
     braun.theme_id = "braun-dark";
     let c = champagne.screen(80, ROWS);

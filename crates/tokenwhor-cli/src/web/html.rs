@@ -149,8 +149,9 @@ pub fn render_html(p: &WebPayload) -> String {
         .replace("@@DATED@@", &dated)
         .replace("@@GENERATED@@", &esc(&p.generated_at))
         .replace("@@FOOTER@@", &footer)
-        .replace("@@PAYLOAD@@", &json_script(p))
         .replace("@@JS@@", JS)
+        // A session title can itself contain a literal template marker.
+        .replace("@@PAYLOAD@@", &json_script(p))
 }
 
 fn cost_summary(p: &WebPayload) -> String {
@@ -225,6 +226,25 @@ mod tests {
         // string back, exactly what JSON.parse will do in the browser
         let back: Value = serde_json::from_str(&json).expect("round trip");
         assert_eq!(back["sessions"][0]["title"], "</script>\u{2028}x");
+    }
+
+    #[test]
+    fn session_titles_with_template_markers_survive_html_export() {
+        let mut payload = crate::web::payload::test_support::empty_payload();
+        payload.sessions.push(crate::web::payload::WebSession {
+            harness: "codex".into(),
+            title: "Review @@JS@@ in the template".into(),
+            tokens: 1,
+            cost_usd: None,
+            models: vec![],
+            started: None,
+        });
+        let html = render_html(&payload);
+        let (_, script) = html
+            .split_once(r#"<script id="payload" type="application/json">"#)
+            .unwrap();
+        let json: Value = serde_json::from_str(script.split_once("</script>").unwrap().0).unwrap();
+        assert_eq!(json["sessions"][0]["title"], payload.sessions[0].title);
     }
 
     #[test]

@@ -4,13 +4,10 @@
 use std::time::Instant;
 
 use tokenwhor_core::format::fmt_tokens;
-use tokenwhor_core::normalize::now_ms;
-use tokenwhor_core::summary::summarize;
-use tokenwhor_store::HistoryDb;
-use tokenwhor_store::data_dir;
+use tokenwhor_store::{HistoryDb, backup_path, data_dir, write_backup};
 
 use crate::commands::device_name;
-use crate::load::{load_all, merge_history};
+use crate::load::load_for_sync;
 
 /// `--scan-timeout=<ms>` is the only flag; `Number(scan)` semantics like the
 /// TS tool (garbage means "not given").
@@ -26,7 +23,7 @@ fn scan_timeout(rest: &[String]) -> Option<u64> {
         .map(|n| n.ceil() as u64)
 }
 
-/// Scan every harness, merge into this machine's history, publish the
+/// Scan enabled harnesses, merge into this machine's history, publish the
 /// totals summary and refresh the local backup. The local merge/outbox is
 /// transactional; a later backup or cloud failure leaves that history saved.
 pub fn run_sync(rest: &[String]) -> i32 {
@@ -34,9 +31,7 @@ pub fn run_sync(rest: &[String]) -> i32 {
         .iter()
         .any(|a| a == "--sources" || a.starts_with("--sources="))
     {
-        eprintln!(
-            "tokenwhor: sync always covers every harness, so the published totals are not partial"
-        );
+        eprintln!("tokenwhor: sync uses saved source settings and includes all retained history");
         return 2;
     }
     let started = Instant::now();
@@ -47,30 +42,20 @@ pub fn run_sync(rest: &[String]) -> i32 {
             return 1;
         }
     };
-    let harnesses = match load_all(None, scan_timeout(rest)) {
-        Ok(harnesses) => merge_history(harnesses, &db, true),
+    let (summary, backup) = match load_for_sync(&db, scan_timeout(rest)) {
+        Ok(reports) => reports,
         Err(err) => {
-            eprintln!("tokenwhor: sync failed: {err}");
+            eprintln!("tokenwhor: {err}");
             return 1;
         }
     };
-    if let Some(failure) = harnesses
-        .iter()
-        .find_map(|h| h.coverage.as_ref().and_then(|c| c.history_error.clone()))
-    {
-        eprintln!("tokenwhor: sync failed, nothing was saved: {failure}");
-        return 1;
-    }
-    let summary = summarize(&harnesses, now_ms());
-    let backup = (|| -> Result<std::path::PathBuf, tokenwhor_store::StoreError> {
-        db.write_summary(&summary)?;
-        let backup = db.export_backup(tokenwhor_store::backup::iso_now())?;
-        tokenwhor_store::backup::write_backup(&backup, &tokenwhor_store::backup::backup_path())
-    })();
-    if let Err(err) = backup {
-        eprintln!("tokenwhor: local history saved; summary or backup failed: {err}");
-        return 1;
-    }
+    let path = match write_backup(&backup, &backup_path()) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("tokenwhor: local history saved; backup write failed: {err}");
+            return 1;
+        }
+    };
     if !crate::load::offline_requested(rest.iter().any(|arg| arg == "--offline")) {
         match db.configured_cloud(&data_dir()) {
             Ok(Some(cloud)) => {
@@ -107,8 +92,6 @@ pub fn run_sync(rest: &[String]) -> i32 {
             summary.harnesses_failed
         );
     }
-    if let Ok(path) = backup {
-        println!("  backup: {}", path.display());
-    }
+    println!("  backup: {}", path.display());
     0
 }

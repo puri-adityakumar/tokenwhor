@@ -346,7 +346,9 @@ fn session_dirs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
 /// tests; the registry collector is [`collect`]. `installed` probes the HOME
 /// directory while `data_path` is the sessions dir inside it, like the TS.
 pub fn load_grok(home: &Path) -> HarnessResult {
-    let sessions_dir = home.join("sessions");
+    load_sessions(home, &home.join("sessions"))
+}
+fn load_sessions(home: &Path, sessions_dir: &Path) -> HarnessResult {
     let mut result = HarnessResult {
         id: HarnessId::new("grok"),
         name: "Grok CLI".to_string(),
@@ -361,7 +363,7 @@ pub fn load_grok(home: &Path) -> HarnessResult {
         return result;
     }
     let mut skipped = 0usize;
-    let dirs = match session_dirs(&sessions_dir) {
+    let dirs = match session_dirs(sessions_dir) {
         Ok(dirs) => dirs,
         Err(_) => {
             skipped += 1;
@@ -459,7 +461,7 @@ pub fn collect(info: &ProviderInfo) -> Result<HarnessResult, String> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(grok_home);
-    Ok(load_grok(&home))
+    Ok(load_sessions(&home, Path::new(&info.data_path)))
 }
 
 #[cfg(test)]

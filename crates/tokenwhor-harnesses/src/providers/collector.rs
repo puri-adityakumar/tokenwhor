@@ -27,9 +27,12 @@ fn emit_error(message: &str) -> i32 {
 /// `{"error":"Harness collector failed"}` + exit 1, so the parent scan
 /// reports that harness as failed without touching its siblings.
 pub fn run(id: &str) -> i32 {
-    let Some(provider) = find_provider(id) else {
+    let Some(mut provider) = find_provider(id) else {
         return emit_error("Unknown harness");
     };
+    if let Ok(path) = std::env::var("TOKENWHOR_COLLECT_PATH") {
+        provider.info.data_path = path;
+    }
     let Some(collect) = provider.collect else {
         // The infra is ported; the 18 collectors land one per module. zcode is
         // registered so far — the rest report this until their port.

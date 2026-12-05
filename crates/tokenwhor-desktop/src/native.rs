@@ -17,10 +17,11 @@ use gpui::{Menu, MenuItem};
 #[cfg(not(target_os = "macos"))]
 use std::{cell::Cell, rc::Rc};
 use tokenwhor_app::StatsOptions;
+use tokenwhor_app::onboarding::Preferences;
 use tokenwhor_core::types::{HARNESS_IDS, HarnessId};
 
 #[derive(Parser)]
-#[command(version, about = "Native TokenWhor usage dashboard")]
+#[command(version, about = "Native Tokenwhor usage dashboard")]
 struct Args {
     /// Run in the menu bar or system tray.
     #[arg(long)]
@@ -78,10 +79,19 @@ pub fn run() {
             })
             .collect()
     });
+    #[cfg(not(target_os = "macos"))]
+    if args.menu_bar && !args.tray_window {
+        if let Err(error) = tray::run() {
+            eprintln!("tokenwhor-desktop: could not run the system tray: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let options = StatsOptions {
         offline: args.offline,
         no_history: args.no_history,
         only,
+        local_sources: Preferences::load().ok().flatten().map(|p| p.sources),
         device: args.device.unwrap_or_else(|| {
             if args.menu_bar {
                 "this".into()
@@ -91,14 +101,6 @@ pub fn run() {
         }),
         ..StatsOptions::default()
     };
-    #[cfg(not(target_os = "macos"))]
-    if args.menu_bar && !args.tray_window {
-        if let Err(error) = tray::run() {
-            eprintln!("tokenwhor-desktop: could not run the system tray: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
     run_gui(options, args.menu_bar);
 }
 
@@ -128,8 +130,8 @@ fn run_gui(options: StatsOptions, menu_bar: bool) {
         )]);
         #[cfg(target_os = "macos")]
         cx.set_menus(vec![Menu {
-            name: "TokenWhor".into(),
-            items: vec![MenuItem::action("Quit TokenWhor", Quit)],
+            name: "Tokenwhor".into(),
+            items: vec![MenuItem::action("Quit Tokenwhor", Quit)],
         }]);
         let usage = cx.new(|_| Usage::new(options));
         cx.set_global(Windows {
@@ -224,6 +226,10 @@ pub fn quit(cx: &mut App) {
 
 fn open_dashboard(harness: Option<HarnessId>, cx: &mut App) -> bool {
     let windows = cx.global::<Windows>();
+    let guided = !windows.menu_bar
+        && std::env::args_os()
+            .skip(1)
+            .all(|s| s.to_string_lossy().starts_with("-psn_"));
     let existing = windows.dashboard;
     let usage = windows.usage.clone();
     #[cfg(target_os = "macos")]
@@ -237,9 +243,11 @@ fn open_dashboard(harness: Option<HarnessId>, cx: &mut App) -> bool {
             })
             .is_ok()
     {
-        usage.update(cx, Usage::refresh_if_stale);
+        if window.read(cx).is_ok_and(|d| !d.in_setup()) {
+            usage.update(cx, Usage::refresh_if_stale);
+        }
         #[cfg(target_os = "linux")]
-        tray::set_x11_title("TokenWhor", cx);
+        tray::set_x11_title("Tokenwhor", cx);
         return true;
     }
     let bounds = Bounds::centered(None, size(px(990.0), px(640.0)), cx);
@@ -247,7 +255,7 @@ fn open_dashboard(harness: Option<HarnessId>, cx: &mut App) -> bool {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("TokenWhor".into()),
+                title: Some("Tokenwhor".into()),
                 ..Default::default()
             }),
             window_min_size: Some(size(px(700.0), px(460.0))),
@@ -258,23 +266,37 @@ fn open_dashboard(harness: Option<HarnessId>, cx: &mut App) -> bool {
             {
                 window.set_app_id("TokenWhor");
                 if gpui::guess_compositor() != "X11" {
-                    window.set_window_title("TokenWhor");
+                    window.set_window_title("Tokenwhor");
                 }
             }
             cx.new(|cx| {
                 let mut dashboard = Dashboard::new(usage.clone(), false, window, cx);
                 dashboard.open(harness, cx);
+                if guided && dashboard.profile.is_none() {
+                    dashboard.start_setup(cx);
+                }
                 dashboard
             })
         },
     ) {
         Ok(window) => {
             cx.global_mut::<Windows>().dashboard = Some(window);
-            usage.update(cx, Usage::refresh_if_stale);
+            if window.read(cx).is_ok_and(|d| !d.in_setup()) {
+                if let Some(p) = window
+                    .read(cx)
+                    .ok()
+                    .and_then(|d| d.profile.clone())
+                    .filter(|_| guided)
+                {
+                    usage.update(cx, |u, cx| u.apply_profile(&p, cx));
+                } else {
+                    usage.update(cx, Usage::refresh_if_stale);
+                }
+            }
             #[cfg(not(target_os = "macos"))]
             let _ = window.update(cx, |_, window, _| window.activate_window());
             #[cfg(target_os = "linux")]
-            tray::set_x11_title("TokenWhor", cx);
+            tray::set_x11_title("Tokenwhor", cx);
             true
         }
         Err(error) => {
@@ -322,7 +344,7 @@ fn toggle_widget(anchor: Anchor, cx: &mut App) {
                 None
             } else {
                 Some(TitlebarOptions {
-                    title: Some("TokenWhor Widget".into()),
+                    title: Some("Tokenwhor Widget".into()),
                     appears_transparent: true,
                     ..Default::default()
                 })
@@ -342,7 +364,7 @@ fn toggle_widget(anchor: Anchor, cx: &mut App) {
             {
                 window.set_app_id("TokenWhor");
                 if gpui::guess_compositor() != "X11" {
-                    window.set_window_title("TokenWhor Widget");
+                    window.set_window_title("Tokenwhor Widget");
                 }
             }
             #[cfg(target_os = "windows")]
@@ -354,7 +376,7 @@ fn toggle_widget(anchor: Anchor, cx: &mut App) {
             cx.global_mut::<Windows>().popup = Some(window);
             let _ = window.update(cx, |_, window, _| window.activate_window());
             #[cfg(target_os = "linux")]
-            tray::set_x11_title("TokenWhor Widget", cx);
+            tray::set_x11_title("Tokenwhor Widget", cx);
             usage.update(cx, Usage::refresh_if_stale);
         }
         Err(error) => eprintln!("tokenwhor-desktop: {error}"),
