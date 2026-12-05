@@ -66,7 +66,7 @@ Platform notes for prebuilt desktop downloads:
   xattr -cr ~/Applications/Tokenwhor.app
   ```
 - **Windows:** Unsigned browser downloads show a one-time Windows SmartScreen prompt; click **More info → Run anyway**.
-- **Linux:** Runs directly with Vulkan (Wayland or X11). Tray mode (`--menu-bar`) needs a StatusNotifierItem-capable panel (KDE Plasma, GNOME with AppIndicator, or XFCE Status Tray).
+- **Linux:** Runs directly with Vulkan (Wayland or X11). Minimal distros may need `libxkbcommon-x11-0` (Debian/Ubuntu) and a Vulkan driver (`mesa-vulkan-drivers`). Tray mode (`--menu-bar`) needs a StatusNotifierItem-capable panel (KDE Plasma, GNOME with AppIndicator, or XFCE Status Tray).
 
 ### From source (setup script)
 
