@@ -8,7 +8,7 @@ use std::{
 };
 use tokenwhor_core::types::{HarnessId, ProviderInfo};
 use tokenwhor_harnesses::providers::providers;
-use tokenwhor_store::{HistoryDb, data_dir, history_db_path, legacy_history_path};
+use tokenwhor_store::{HistoryDb, data_dir, history_db_path};
 use tokenwhor_sync::client::{self, CloudConfig, HttpClient};
 
 pub const STEP: &str = include_str!("../assets/step.txt");
@@ -126,7 +126,6 @@ pub enum Action {
     Edit(Field),
     Toggle(usize),
     Rescan,
-    Import,
     Check,
     Finish,
 }
@@ -152,8 +151,6 @@ pub struct Wizard {
     returning: bool,
     allow_connect: bool,
     no_history: bool,
-    legacy: bool,
-    import: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Storage {
@@ -167,7 +164,6 @@ impl Wizard {
         Self::new_in(
             &data_dir(),
             providers().into_iter().map(|p| p.info).collect(),
-            !no_history && legacy_history_path().is_file(),
             offline,
             no_history,
         )
@@ -175,7 +171,6 @@ impl Wizard {
     fn new_in(
         dir: &Path,
         agents: Vec<ProviderInfo>,
-        legacy: bool,
         offline: bool,
         no_history: bool,
     ) -> Result<Self, String> {
@@ -238,8 +233,6 @@ impl Wizard {
             paired,
             allow_connect: !offline && !no_history,
             no_history,
-            legacy,
-            import: false,
         };
         w.rescan();
         Ok(w)
@@ -364,7 +357,7 @@ impl Wizard {
                     .into()
             }
             Page::Review => format!(
-                "{} · {} agents · {}\nProfile: {}{}{}",
+                "{} · {} agents · {}\nProfile: {}{}",
                 self.storage_label(),
                 self.prefs.sources.len(),
                 self.prefs.device,
@@ -374,11 +367,6 @@ impl Wizard {
                 } else {
                     ""
                 },
-                if self.import {
-                    " · Import earlier history"
-                } else {
-                    ""
-                }
             ),
         }
     }
@@ -403,7 +391,6 @@ impl Wizard {
     }
     pub fn has_changes(&self, saved: &Preferences) -> bool {
         &self.prefs != saved
-            || self.import
             || self.storage
                 != if self.paired {
                     Storage::Existing
@@ -548,16 +535,6 @@ impl Wizard {
                     ),
                     Edit(Field::Photo),
                 );
-                if self.legacy {
-                    add(
-                        if self.import {
-                            "[x] Import earlier history.sqlite"
-                        } else {
-                            "[ ] Import earlier history.sqlite"
-                        },
-                        Import,
-                    );
-                }
                 add("Review setup", Go(Review));
             }
             Review => add(
@@ -636,8 +613,6 @@ impl Wizard {
                     self.prefs.sources.push(id.clone())
                 }
             }
-            Action::Import if self.legacy => self.import = !self.import,
-            Action::Import => return Err("Earlier history is unavailable for import.".into()),
             Action::Rescan if self.scan.is_none() => {
                 self.scan_agents();
             }
@@ -738,11 +713,10 @@ impl Wizard {
         Ok(())
     }
     pub fn finish(&mut self) -> Result<(), String> {
-        let legacy = self.import.then(legacy_history_path).unwrap_or_default();
-        self.finish_in(&data_dir(), &history_db_path(), &legacy)
+        self.finish_in(&data_dir(), &history_db_path())
     }
 
-    fn finish_in(&mut self, dir: &Path, destination: &Path, legacy: &Path) -> Result<(), String> {
+    fn finish_in(&mut self, dir: &Path, destination: &Path) -> Result<(), String> {
         self.message.clear();
         let disconnect = self.storage == Storage::Local && self.paired;
         if self.storage == Storage::Connect {
@@ -758,11 +732,6 @@ impl Wizard {
         }
         let save_error = |e| format!("Cannot save local profile: {e}");
         let profile = self.prefs.stage(dir).map_err(save_error)?;
-        let imported = if self.import {
-            crate::import::prepare(legacy, destination).map_err(|e| e.to_string())?
-        } else {
-            Vec::new()
-        };
         let scanned = if self.storage == Storage::Connect {
             Some(crate::load::load_with_paths(
                 Some(&self.prefs.sources),
@@ -773,12 +742,12 @@ impl Wizard {
             None
         };
 
-        let _guard = if self.storage != Storage::Existing || self.import {
+        let _guard = if self.storage != Storage::Existing {
             let guard = client::lock_config(dir)?;
             let current = client::load_config(dir);
             let matches_review = match (&self.saved_config, &current) {
                 (Ok(reviewed), Ok(current)) => reviewed == current,
-                (Err(_), Err(_)) if self.storage != Storage::Existing => {
+                (Err(_), Err(_)) => {
                     self.invalid_config_fingerprint.is_some()
                         && client::config_fingerprint(dir)? == self.invalid_config_fingerprint
                 }
@@ -795,7 +764,7 @@ impl Wizard {
             None
         };
 
-        let db = (scanned.is_some() || disconnect || !imported.is_empty())
+        let db = (scanned.is_some() || disconnect)
             .then(|| HistoryDb::open(destination).map_err(|e| e.to_string()))
             .transpose()?;
         let mut enrollment = None;
@@ -821,11 +790,7 @@ impl Wizard {
                 self.paired = false;
                 self.disconnected = true;
             }
-            if !imported.is_empty() {
-                db.merge_all(imported, true).map_err(|e| e.to_string())?;
-            }
         }
-        self.import = false;
         Preferences::install(profile, dir).map_err(save_error)?;
         self.replacing_profile = false;
         if let Some((cloud, name)) = enrollment {
@@ -893,33 +858,14 @@ mod tests {
         }
     }
 
-    fn import_fixture(dir: &Path) -> std::path::PathBuf {
-        let path = dir.join("earlier-history.json");
-        let backup = serde_json::json!({
-            "version": 1,
-            "deviceId": "fixture",
-            "exportedAt": "",
-            "harnesses": {
-                "grok": {
-                    "sessions": [["fixture", {"session": tokenwhor_core::testing::s(100), "observedAt": 1}]],
-                    "quotas": []
-                }
-            }
-        });
-        fs::write(&path, serde_json::to_vec(&backup).unwrap()).unwrap();
-        path
-    }
-
     #[test]
-    fn disconnect_rechecks_the_reviewed_token_under_lock_before_importing() {
+    fn disconnect_rechecks_the_reviewed_token_under_lock() {
         let dir = tempfile::tempdir().unwrap();
         let config = saved_config("https://fixture.example.invalid".into());
         client::save_config(dir.path(), &config).unwrap();
-        let source = import_fixture(dir.path());
         let destination = dir.path().join("history-v2.sqlite");
-        let mut wizard = Wizard::new_in(dir.path(), vec![], true, false, false).unwrap();
+        let mut wizard = Wizard::new_in(dir.path(), vec![], false, false).unwrap();
         wizard.activate(Action::Local).unwrap();
-        wizard.activate(Action::Import).unwrap();
 
         let guard = client::lock_config(dir.path()).unwrap();
         let rotated = CloudConfig {
@@ -927,7 +873,7 @@ mod tests {
             ..config
         };
         std::thread::scope(|scope| {
-            let finish = scope.spawn(|| wizard.finish_in(dir.path(), &destination, &source));
+            let finish = scope.spawn(|| wizard.finish_in(dir.path(), &destination));
             client::save_config(dir.path(), &rotated).unwrap();
             drop(guard);
             assert!(
@@ -952,37 +898,35 @@ mod tests {
         let path = dir.path().join("cloud-device.json");
         fs::write(&path, b"{bad-one").unwrap();
         let db = dir.path().join("history.sqlite");
-        let mut before = Wizard::new_in(dir.path(), vec![], true, false, false).unwrap();
+        let mut before = Wizard::new_in(dir.path(), vec![], false, false).unwrap();
         before.activate(Action::Local).unwrap();
         fs::write(&path, b"{bad-two").unwrap();
         assert!(
             before
-                .finish_in(dir.path(), &db, &db)
+                .finish_in(dir.path(), &db)
                 .unwrap_err()
                 .contains("connection changed")
         );
         assert!(path.is_file());
 
-        let mut after = Wizard::new_in(dir.path(), vec![], true, false, false).unwrap();
+        let mut after = Wizard::new_in(dir.path(), vec![], false, false).unwrap();
         after.activate(Action::Local).unwrap();
-        after.finish_in(dir.path(), &db, &db).unwrap();
+        after.finish_in(dir.path(), &db).unwrap();
         assert!(after.take_disconnected());
         assert!(client::load_config(dir.path()).unwrap().is_none());
     }
 
     #[test]
-    fn failed_enrollment_leaves_the_previous_backend_without_imported_rows() {
+    fn failed_enrollment_leaves_the_previous_backend_intact() {
         use std::{io::Read, net::TcpListener, time::Duration};
 
         let dir = tempfile::tempdir().unwrap();
         let config = saved_config("https://fixture.example.invalid".into());
         client::save_config(dir.path(), &config).unwrap();
-        let source = import_fixture(dir.path());
         let destination = dir.path().join("history-v2.sqlite");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut wizard = Wizard::new_in(dir.path(), vec![], true, false, false).unwrap();
+        let mut wizard = Wizard::new_in(dir.path(), vec![], false, false).unwrap();
         wizard.activate(Action::Connect).unwrap();
-        wizard.activate(Action::Import).unwrap();
         wizard.url = format!("http://{}", listener.local_addr().unwrap());
         wizard.token = "fixture-owner-token".into();
         let server = std::thread::spawn(move || {
@@ -1002,9 +946,7 @@ mod tests {
                 .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .unwrap();
         });
-        let error = wizard
-            .finish_in(dir.path(), &destination, &source)
-            .unwrap_err();
+        let error = wizard.finish_in(dir.path(), &destination).unwrap_err();
         assert_eq!(error, "enrollment failed: cloud request returned HTTP 503");
         server.join().unwrap();
         assert_eq!(client::load_config(dir.path()).unwrap(), Some(config));
@@ -1014,26 +956,20 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_imports_locally_and_rejects_a_sync_using_the_previous_credentials() {
+    fn disconnect_rejects_a_sync_using_the_previous_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let config = saved_config("https://fixture.example.invalid".into());
         client::save_config(dir.path(), &config).unwrap();
-        let source = import_fixture(dir.path());
         let destination = dir.path().join("history-v2.sqlite");
         let previous_db = HistoryDb::open(&destination).unwrap();
         let stale = previous_db.configured_cloud(dir.path()).unwrap().unwrap();
-        let mut wizard = Wizard::new_in(dir.path(), vec![], true, false, false).unwrap();
+        let mut wizard = Wizard::new_in(dir.path(), vec![], false, false).unwrap();
         wizard.activate(Action::Local).unwrap();
-        wizard.activate(Action::Import).unwrap();
-        wizard.finish_in(dir.path(), &destination, &source).unwrap();
+        wizard.finish_in(dir.path(), &destination).unwrap();
 
-        let db = HistoryDb::open(&destination).unwrap();
         assert!(client::load_config(dir.path()).unwrap().is_none());
         assert!(wizard.take_disconnected());
         assert!(!wizard.take_disconnected());
-        assert_eq!(db.pending_change_count().unwrap(), 1);
-        let session = &db.read_state("grok").unwrap().sessions[0].session;
-        assert_eq!(session.harness.as_str(), "grok");
         assert_eq!(
             crate::sync::sync_cloud(&stale).unwrap_err(),
             "cloud enrollment changed during sync"
@@ -1050,7 +986,7 @@ mod tests {
         let err = Preferences::read(&path).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!err.to_string().contains("private fixture text"));
-        let wizard = Wizard::new_in(dir.path(), vec![], false, true, false).unwrap();
+        let wizard = Wizard::new_in(dir.path(), vec![], true, false).unwrap();
         assert!(wizard.detail().contains("Finish setup to replace it"));
         let staged = wizard.prefs.stage(dir.path()).unwrap();
         assert_eq!(fs::read(&path).unwrap(), original);
@@ -1065,8 +1001,7 @@ mod tests {
         fs::write(&location, b"fixture").unwrap();
         let file = ProviderInfo::new("opencode", "OpenCode", location.to_str().unwrap());
         let folder = ProviderInfo::new("codex", "Codex CLI", location.to_str().unwrap());
-        let mut wizard =
-            Wizard::new_in(dir.path(), vec![file, folder], false, true, false).unwrap();
+        let mut wizard = Wizard::new_in(dir.path(), vec![file, folder], true, false).unwrap();
         assert_eq!(wizard.found, [true, false]);
         assert_eq!(wizard.prefs.sources, [HarnessId::new("opencode")]);
         wizard.activate(Action::Edit(Field::Path(0))).unwrap();
@@ -1078,7 +1013,7 @@ mod tests {
     #[test]
     fn editing_the_server_address_drops_the_previous_server_token() {
         let dir = tempfile::tempdir().unwrap();
-        let mut wizard = Wizard::new_in(dir.path(), vec![], false, false, false).unwrap();
+        let mut wizard = Wizard::new_in(dir.path(), vec![], false, false).unwrap();
         wizard.activate(Action::Connect).unwrap();
         wizard.activate(Action::Edit(Field::Url)).unwrap();
         wizard.paste("https://first.example.invalid");
@@ -1113,7 +1048,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut wizard = Wizard::new_in(dir.path(), vec![], false, false, true).unwrap();
+        let mut wizard = Wizard::new_in(dir.path(), vec![], false, true).unwrap();
         wizard.activate(Action::Go(Page::Storage)).unwrap();
         assert!(
             wizard

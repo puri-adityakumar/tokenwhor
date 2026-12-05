@@ -1,8 +1,6 @@
 use crate::data::{Data, LOCAL_DEVICE, Usage};
 use crate::native;
-#[cfg(target_os = "macos")]
 use crate::status::{self, OutsideClick};
-#[cfg(target_os = "macos")]
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight,
@@ -16,12 +14,7 @@ use tokenwhor_app::dashboard::{
 use tokenwhor_core::format::{fmt_number, fmt_tokens};
 use tokenwhor_core::types::HarnessId;
 
-#[cfg(target_os = "macos")]
 const MONOSPACE: &str = "Menlo";
-#[cfg(target_os = "windows")]
-const MONOSPACE: &str = "Consolas";
-#[cfg(target_os = "linux")]
-const MONOSPACE: &str = "DejaVu Sans Mono";
 
 const THEMES: [&str; 4] = [
     "champagne-dark",
@@ -82,7 +75,6 @@ pub struct Dashboard {
     pub profile: Option<Preferences>,
     usage: Entity<Usage>,
     _subscriptions: Vec<Subscription>,
-    #[cfg(target_os = "macos")]
     _outside: Option<(OutsideClick, gpui::Task<()>)>,
     focus: FocusHandle,
     widget: bool,
@@ -116,7 +108,6 @@ impl Dashboard {
         let mut subscriptions = vec![cx.observe_in(&usage, window, |_, _, window, cx| {
             cx.notify();
             window.refresh();
-            #[cfg(target_os = "macos")]
             status::request_frame(window);
         })];
         if widget {
@@ -129,7 +120,6 @@ impl Dashboard {
                 was_active = active;
             }));
         }
-        #[cfg(target_os = "macos")]
         let outside = if widget {
             let (tx, mut rx) = mpsc::unbounded();
             OutsideClick::new(move || {
@@ -167,7 +157,6 @@ impl Dashboard {
             theme,
             pattern,
             _subscriptions: subscriptions,
-            #[cfg(target_os = "macos")]
             _outside: outside,
             emblems: std::array::from_fn(|i| Rc::new(emblem(i, pattern))),
             view: 0,
@@ -1212,11 +1201,7 @@ impl Dashboard {
             return;
         }
         if self.editing {
-            let shortcut = if cfg!(target_os = "macos") {
-                mods.platform
-            } else {
-                mods.control
-            };
+            let shortcut = mods.platform;
             match key {
                 "escape" | "enter" => self.editing = false,
                 "a" if shortcut => self.replace_filter = true,

@@ -6,10 +6,7 @@ use tokenwhor_app::{StatsOptions, StatsService, StatsSnapshot};
 use tokenwhor_core::format::{fmt_number, fmt_tokens};
 use tokenwhor_core::types::{CostSource, total_tokens};
 
-#[cfg(target_os = "macos")]
 pub const LOCAL_DEVICE: &str = "This Mac";
-#[cfg(not(target_os = "macos"))]
-pub const LOCAL_DEVICE: &str = "This device";
 
 pub struct Record {
     pub name: String,

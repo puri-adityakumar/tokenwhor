@@ -1,7 +1,3 @@
-# Local scratch and editor state
-/reference/
-/.zcode/
-
 # Rust
 /target/
 **/*.rs.bk
@@ -14,13 +10,11 @@
 .env.*
 !.env.example
 
-# Local usage, shareable reports and device credentials
+# Local usage, reports and device credentials
 *.sqlite
 *.sqlite-*
 *.db
 *.db-*
 cloud-device.json
-backup/local.json
-usage.html
 usage.json
 sync.log

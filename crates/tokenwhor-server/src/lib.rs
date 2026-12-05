@@ -1,12 +1,12 @@
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokenwhor_core::types::TokenBreakdown;
+
 use tokenwhor_sync::protocol::{
     AccountStatusResponse, ChangeAck, CreatePairingCodeRequest, DeviceDetailResponse, DeviceInfo,
     DeviceSummary, DevicesResponse, ENROLLMENT_ATTEMPT_HEADER, ENROLLMENT_FLOOR_HEADER,
@@ -170,25 +170,12 @@ pub struct AppState {
     db_config: Arc<Config>,
     db: Arc<Mutex<Option<DbSlot>>>,
     owner_hash: Vec<u8>,
-    public_slug: Option<String>,
-    public_cache: Arc<Mutex<Option<(Instant, PublicStats)>>>,
 }
 
 impl AppState {
-    pub async fn connect(
-        database_url: &str,
-        owner_token: &str,
-        public_slug: Option<String>,
-    ) -> Result<Self, String> {
+    pub async fn connect(database_url: &str, owner_token: &str) -> Result<Self, String> {
         if owner_token.len() < 32 {
             return Err("OWNER_TOKEN must contain at least 32 characters".into());
-        }
-        if let Some(slug) = &public_slug
-            && (slug.is_empty()
-                || slug.len() > 80
-                || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-        {
-            return Err("PUBLIC_SLUG must be 1-80 ASCII letters, digits, or hyphens".into());
         }
         let config = database_config(database_url)?;
         let mut client = open_client(&config).await?;
@@ -273,8 +260,6 @@ impl AppState {
                 last_used: Instant::now(),
             }))),
             owner_hash: hash(owner_token.as_bytes()),
-            public_slug,
-            public_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -383,8 +368,6 @@ pub fn router(state: AppState) -> Router {
             get(list_pairing_codes).post(create_pairing_code),
         )
         .route("/v1/pairing-codes/{id}", delete(revoke_pairing_code))
-        .route("/api/public/{slug}/stats", get(public_stats))
-        .route("/api/public/{slug}/card.svg", get(public_card))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
@@ -1155,158 +1138,10 @@ async fn revoke_device(
     }))
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PublicStats {
-    sessions: usize,
-    devices_with_snapshots: usize,
-    token_buckets: TokenBreakdown,
-    sessions_by_harness: std::collections::BTreeMap<String, usize>,
-    cost_usd_floor: f64,
-    updated_at: i64,
-    completeness_caveat: &'static str,
-    cost_caveat: &'static str,
-    day_basis_caveat: &'static str,
-}
-async fn public_data(s: &AppState, slug: &str) -> ApiResult<PublicStats> {
-    if s.public_slug.as_deref() != Some(slug) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not found"));
-    }
-    let mut cache = s.public_cache.lock().await;
-    if let Some((at, data)) = cache.as_ref()
-        && at.elapsed() < std::time::Duration::from_secs(60)
-    {
-        return Ok(data.clone());
-    }
-    let mut lease = s.acquire_db().await?;
-    let tx = lease.transaction().await?;
-    let rows = tx
-        .query(
-            "SELECT device_id,snapshot FROM session_state WHERE snapshot IS NOT NULL",
-            &[],
-        )
-        .await
-        .map_err(|_| internal())?
-        .into_iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, Option<Value>>(1)))
-        .collect::<Vec<_>>();
-    let updated_at = tx
-        .query_one("SELECT COALESCE(MAX(last_sync_at),0) FROM devices", &[])
-        .await
-        .map_err(|_| internal())?
-        .get(0);
-    tx.commit().await.map_err(|_| internal())?;
-    drop(lease);
-    let snapshots = rows
-        .iter()
-        .filter_map(|(_, v)| v.as_ref())
-        .filter_map(|v| serde_json::from_value::<UsageSnapshot>(v.clone()).ok())
-        .collect::<Vec<_>>();
-    let token_buckets = snapshots
-        .iter()
-        .fold(TokenBreakdown::default(), |mut total, v| {
-            total.input = total.input.saturating_add(v.tokens.input);
-            total.output = total.output.saturating_add(v.tokens.output);
-            total.cache_read = total.cache_read.saturating_add(v.tokens.cache_read);
-            total.cache_write = total.cache_write.saturating_add(v.tokens.cache_write);
-            total.reasoning = total.reasoning.saturating_add(v.tokens.reasoning);
-            total
-        });
-    let mut sessions_by_harness = std::collections::BTreeMap::new();
-    for snapshot in &snapshots {
-        let id = snapshot.harness.as_str();
-        let label = if tokenwhor_core::types::HARNESS_IDS.contains(&id) {
-            id.to_string()
-        } else {
-            "other".to_string()
-        };
-        *sessions_by_harness.entry(label).or_insert(0) += 1;
-    }
-    let cost = snapshots
-        .iter()
-        .filter_map(|v| v.cost_usd)
-        .fold(0.0f64, |total, value| (total + value).min(1.0e12));
-    let devices = rows
-        .iter()
-        .map(|r| &r.0)
-        .collect::<std::collections::HashSet<_>>()
-        .len();
-    let data = PublicStats {
-        sessions: snapshots.len(),
-        devices_with_snapshots: devices,
-        token_buckets,
-        sessions_by_harness,
-        cost_usd_floor: (cost * 100.0).floor() / 100.0,
-        updated_at,
-        completeness_caveat: "Only synced session snapshots are represented. Data sources that cannot provide snapshots are omitted, so totals may be incomplete.",
-        cost_caveat: "Known reported and estimated session costs only; unknown costs are excluded. Rounded down to cents and capped at $1 trillion.",
-        day_basis_caveat: "No public daily totals are included; session day basis comes from source snapshots.",
-    };
-    *cache = Some((std::time::Instant::now(), data.clone()));
-    Ok(data)
-}
-fn cache_headers(mut response: Response) -> Response {
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=60, stale-while-revalidate=300"),
-    );
-    // Only opt-in public responses are readable by arbitrary website origins.
-    // Private sync endpoints intentionally have no permissive CORS headers.
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    response
-}
-async fn public_stats(State(s): State<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
-    let data = public_data(&s, &slug).await?;
-    Ok(cache_headers(Json(data).into_response()))
-}
-fn xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-async fn public_card(State(s): State<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
-    let d = public_data(&s, &slug).await?;
-    let tokens = d
-        .token_buckets
-        .input
-        .saturating_add(d.token_buckets.output)
-        .saturating_add(d.token_buckets.cache_read)
-        .saturating_add(d.token_buckets.cache_write)
-        .saturating_add(d.token_buckets.reasoning);
-    let svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"560\" height=\"190\" viewBox=\"0 0 560 190\"><rect width=\"560\" height=\"190\" rx=\"18\" fill=\"#171717\"/><text x=\"28\" y=\"42\" fill=\"#fafafa\" font-family=\"sans-serif\" font-size=\"20\">Tokenwhor shared usage</text><text x=\"28\" y=\"92\" fill=\"#f0c674\" font-family=\"sans-serif\" font-size=\"30\">{} tokens</text><text x=\"28\" y=\"130\" fill=\"#ddd\" font-family=\"sans-serif\" font-size=\"16\">{} sessions · {} devices with snapshots · known cost floor ${:.2}</text><text x=\"28\" y=\"165\" fill=\"#999\" font-family=\"sans-serif\" font-size=\"11\">{}</text></svg>",
-        tokens,
-        d.sessions,
-        d.devices_with_snapshots,
-        d.cost_usd_floor,
-        xml("Synced session snapshots only; totals may be incomplete.")
-    );
-    let response = (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
-        Body::from(svg),
-    )
-        .into_response();
-    Ok(cache_headers(response))
-}
-
 pub async fn serve_from_env() -> Result<(), String> {
     let database_url =
         env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required".to_string())?;
     let owner_token = env::var("OWNER_TOKEN").map_err(|_| "OWNER_TOKEN is required".to_string())?;
-    let public_slug = if env::var("PUBLIC_SHARING").ok().as_deref() == Some("true") {
-        Some(
-            env::var("PUBLIC_SLUG")
-                .map_err(|_| "PUBLIC_SLUG is required when PUBLIC_SHARING=true".to_string())?,
-        )
-    } else {
-        None
-    };
     let bind = env::var("BIND").unwrap_or_else(|_| "0.0.0.0".into());
     let port = env::var("PORT")
         .unwrap_or_else(|_| "8080".into())
@@ -1316,7 +1151,7 @@ pub async fn serve_from_env() -> Result<(), String> {
         .parse()
         .map_err(|_| "BIND must be a valid IPv4 or IPv6 address".to_string())?;
     let addr = SocketAddr::new(bind, port);
-    let state = AppState::connect(&database_url, &owner_token, public_slug).await?;
+    let state = AppState::connect(&database_url, &owner_token).await?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|_| "could not bind server listener".to_string())?;
@@ -1446,11 +1281,10 @@ mod tests {
     }
 
     #[test]
-    fn names_and_svg_text_are_bounded_and_escaped() {
+    fn names_are_bounded() {
         assert!(valid_name("Laptop"));
         assert!(!valid_name("  "));
         assert!(!valid_name(&"x".repeat(MAX_NAME + 1)));
-        assert_eq!(xml("<a & 'b'>\""), "&lt;a &amp; &apos;b&apos;&gt;&quot;");
     }
     #[test]
     fn rejects_invalid_numeric_snapshots() {
@@ -1461,7 +1295,7 @@ mod tests {
             model_basis: None,
             started_at: 1,
             last_active_at: 2,
-            tokens: TokenBreakdown::default(),
+            tokens: tokenwhor_core::types::TokenBreakdown::default(),
             cost_usd: None,
             cost_source: tokenwhor_core::types::CostSource::Unknown,
             models: vec![],

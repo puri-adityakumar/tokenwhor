@@ -74,7 +74,7 @@ async fn postgres_v1_auth_revision_pull_and_revoke_contract() {
     );
 
     let owner = "synthetic-owner-token-for-integration-tests-000000";
-    let state = AppState::connect(&database_url, owner, None)
+    let state = AppState::connect(&database_url, owner)
         .await
         .expect("test database connection");
     let app = router(state);

@@ -1,4 +1,0 @@
-# Convenience alias: writes a standalone HTML usage report to usage.html
-# without opening a browser.
-[alias]
-web = "run --bin tokenwhor-rs -- --html --out usage.html"

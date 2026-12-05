@@ -1,6 +1,5 @@
-//! Binary-level tests of the subcommands against the LOCAL store (P4):
-//! `sync` on a machine with no harness data, `import` from a backup file,
-//! `service` argument handling (never installing a real launchd agent).
+//! Binary-level tests of the subcommands against the LOCAL store and cloud
+//! sync endpoints.
 
 mod common;
 
@@ -34,10 +33,10 @@ fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_tokenwhor-rs"))
 }
 
-/// A one-session qwen backup in the TS `BackupFile` shape.
-fn backup_fixture(path: &std::path::Path) {
-    let session = serde_json::json!({
-        "id": "s1", "harness": "old-qwen-id", "name": "fixture", "project": "/work",
+/// Seed one retained `qwen` session and quota directly into the local SQLite store.
+fn seed_qwen_history(data_dir: &std::path::Path) {
+    let session: tokenwhor_core::types::SessionUsage = serde_json::from_value(serde_json::json!({
+        "id": "s1", "harness": "qwen", "name": "fixture", "project": "/work",
         "model": "gpt-5", "startedAt": 1_700_000_000_000i64, "lastActiveAt": 1_700_000_000_000i64,
         "tokens": { "input": 100, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0 },
         "costUsd": null, "costSource": "unknown",
@@ -46,89 +45,27 @@ fn backup_fixture(path: &std::path::Path) {
             "tokens": { "input": 100, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0 },
             "costUsd": null, "costSource": "unknown"
         }]
-    });
-    let backup = serde_json::json!({
-        "version": 1, "deviceId": "tw_test", "exportedAt": "2026-10-26T00:00:00.000Z",
-        "harnesses": { "qwen": {
-            "sessions": [["qwen|s1", { "session": session, "observedAt": 1 }]],
-            "quotas": [["fixture-quota", {
-                "quota": {"harness": "old-qwen-id", "scope": "session", "unit": "tokens", "limit": 200, "observedAt": 1, "source": "recorded"},
-                "observedAt": 1
-            }]]
-        } }
-    });
-    std::fs::write(path, serde_json::to_string(&backup).unwrap()).unwrap();
-}
-
-#[test]
-fn import_copies_a_backup_into_the_local_store() {
-    let data = TempDir::new("import-data");
-    let fixture = data.0.join("backup.json");
-    backup_fixture(&fixture);
-    let out = bin()
-        .env("TOKENWHOR_DATA_DIR", &data.0)
-        .arg("import")
-        .arg(&fixture)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
-    assert!(
-        stdout.starts_with("imported 1 sessions across 1 harnesses (100 tokens) into "),
-        "{stdout}"
-    );
-    assert!(stdout.contains(&format!("source kept untouched: {}", fixture.display())));
-    let db = tokenwhor_store::HistoryDb::open(&data.0.join("history-v2.sqlite")).unwrap();
-    let saved = db.read_state("qwen").unwrap();
-    assert_eq!(saved.sessions[0].session.harness.as_str(), "qwen");
-    assert_eq!(saved.quotas[0].quota.harness.as_str(), "qwen");
-    // the source is read-only to the import: byte-identical after
-    let before = std::fs::read(&fixture).unwrap();
-    let _ = bin()
-        .env("TOKENWHOR_DATA_DIR", &data.0)
-        .arg("import")
-        .arg(&fixture)
-        .output()
-        .unwrap();
-    assert_eq!(
-        std::fs::read(&fixture).unwrap(),
-        before,
-        "import never touches the source"
-    );
-}
-
-#[test]
-fn import_names_a_missing_source_and_exits_2() {
-    let data = TempDir::new("import-missing");
-    let out = bin()
-        .env("TOKENWHOR_DATA_DIR", &data.0)
-        .arg("import")
-        .arg(data.0.join("nope.json"))
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).starts_with("tokenwhor: nothing to import at "));
-}
-
-#[test]
-fn import_rejects_unknown_options_and_extra_paths_without_opening_the_store() {
-    let home = TempDir::new("import-arguments");
-    let fixture = home.0.join("backup.json");
-    backup_fixture(&fixture);
-    for args in [
-        vec!["--oops"],
-        vec![fixture.to_str().unwrap(), "extra.json"],
-    ] {
-        let out = isolated_cli(&home.0)
-            .env("TOKENWHOR_DATA_DIR", &home.0)
-            .arg("import")
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(2));
-        assert!(!home.0.join("history-v2.sqlite").exists());
-    }
+    }))
+    .unwrap();
+    let quota: tokenwhor_core::types::QuotaSnapshot = serde_json::from_value(serde_json::json!({
+        "harness": "qwen", "scope": "session", "unit": "tokens", "limit": 200, "observedAt": 1, "source": "recorded"
+    }))
+    .unwrap();
+    let db = tokenwhor_store::HistoryDb::open(&data_dir.join("history-v2.sqlite")).unwrap();
+    db.merge(
+        tokenwhor_core::types::HarnessResult {
+            id: tokenwhor_core::types::HarnessId::new("qwen"),
+            name: "Qwen Code".into(),
+            installed: true,
+            data_path: String::new(),
+            sessions: vec![session],
+            error: None,
+            coverage: None,
+            quotas: Some(vec![quota]),
+        },
+        true,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -157,7 +94,7 @@ fn reports_use_saved_sources_unless_the_cli_overrides_them() {
 }
 
 #[test]
-fn sync_scans_writes_the_summary_and_a_backup() {
+fn sync_scans_and_writes_the_summary() {
     // A fake $HOME with no harness data at all: every collector answers
     // uninstalled, the merge is empty, and sync still publishes.
     let home = TempDir::new("sync-home");
@@ -174,9 +111,7 @@ fn sync_scans_writes_the_summary_and_a_backup() {
         stdout.contains("synced 0 sessions, 0 harnesses, 0 tokens to "),
         "{stdout}"
     );
-    assert!(stdout.contains("backup: "), "{stdout}");
     assert!(data.0.join("history-v2.sqlite").exists());
-    assert!(data.0.join("backup/local.json").exists());
 }
 
 #[test]
@@ -193,22 +128,12 @@ fn sync_refuses_a_partial_sources_filter() {
 fn sync_scans_the_saved_sources_and_summarizes_history_from_disabled_agents() {
     let home = TempDir::new("sync-saved-sources");
     let data = TempDir::new("sync-saved-history");
-    let fixture = data.0.join("import.json");
-    backup_fixture(&fixture);
+    seed_qwen_history(&data.0);
     let command = || {
         let mut command = isolated_cli(&home.0);
         command.env("TOKENWHOR_DATA_DIR", &data.0);
         command
     };
-    assert!(
-        command()
-            .arg("import")
-            .arg(&fixture)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
 
     let codex = home.0.join(".codex/sessions");
     std::fs::create_dir_all(&codex).unwrap();
@@ -236,15 +161,12 @@ fn sync_scans_the_saved_sources_and_summarizes_history_from_disabled_agents() {
         let saved = db.read_summary().unwrap().unwrap().summary;
         assert_eq!(saved.sessions, expected);
         assert_eq!(saved.tokens, i64::try_from(expected).unwrap() * 100);
-        let backup = tokenwhor_store::read_backup_file(&data.0.join("backup/local.json")).unwrap();
+        let state = db.read_all_state().unwrap();
         assert_eq!(
-            backup
-                .values()
-                .map(|state| state.sessions.len())
-                .sum::<usize>(),
+            state.values().map(|s| s.sessions.len()).sum::<usize>(),
             saved.sessions
         );
-        assert_eq!(backup["qwen"].quotas.len(), 1);
+        assert_eq!(state["qwen"].quotas.len(), 1);
     }
 }
 
@@ -326,69 +248,6 @@ fn cloud_enroll_keeps_the_previous_credentials_when_cache_reset_fails() {
 }
 
 #[test]
-fn service_arguments_match_the_ts_messages() {
-    // only argument handling — a real install would touch launchd
-    let out = bin()
-        .arg("service")
-        .arg("install")
-        .arg("--every=1")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        "tokenwhor: --every needs whole minutes, 5 or more\n"
-    );
-    let out = bin()
-        .arg("service")
-        .arg("install")
-        .arg("--daily=25:00")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr),
-        "tokenwhor: --daily needs a time like 12:00 (24-hour)\n"
-    );
-    let out = bin().arg("service").arg("bogus").output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    #[cfg(target_os = "macos")]
-    assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: tokenwhor service"));
-    #[cfg(all(unix, not(target_os = "macos")))]
-    assert!(String::from_utf8_lossy(&out.stdout).contains("add to crontab:"));
-    #[cfg(windows)]
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Windows Task Scheduler"));
-    // Status is read-only and exits 0 for any existing launchd state.
-    let home = TempDir::new("service-home");
-    let out = isolated_cli(&home.0)
-        .arg("service")
-        .arg("status")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(0));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    #[cfg(target_os = "macos")]
-    assert!(
-        stdout.starts_with("running\n")
-            || stdout.starts_with("installed but not loaded\n")
-            || stdout.starts_with("not installed\n"),
-        "{stdout}"
-    );
-    #[cfg(all(unix, not(target_os = "macos")))]
-    for line in ["add to crontab:", "@reboot ", "0 12 * * * "] {
-        assert!(stdout.contains(line), "{stdout}");
-    }
-    #[cfg(windows)]
-    for line in [
-        "Windows Task Scheduler",
-        "Add arguments: sync",
-        "Trigger: Daily at 12:00",
-    ] {
-        assert!(stdout.contains(line), "{stdout}");
-    }
-}
-
-#[test]
 fn cloud_commands_are_opt_in_and_reject_owner_tokens_in_argv() {
     let data = TempDir::new("cloud-command-data");
     let status = bin()
@@ -428,15 +287,7 @@ fn headless_enrollment_backfills_history_and_saves_only_the_device_token() {
 
     let home = TempDir::new("enroll-home");
     let data = TempDir::new("enroll-data");
-    let fixture = data.0.join("backup.json");
-    backup_fixture(&fixture);
-    let result = bin()
-        .env("TOKENWHOR_DATA_DIR", &data.0)
-        .arg("import")
-        .arg(&fixture)
-        .output()
-        .unwrap();
-    assert!(result.status.success());
+    seed_qwen_history(&data.0);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());

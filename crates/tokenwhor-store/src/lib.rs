@@ -1,26 +1,16 @@
-//! `tokenwhor-store` — local SQLite retained history, backup/import, and cloud
-//! sync cache/outbox state.
+//! `tokenwhor-store` — local SQLite retained history and cloud sync
+//! cache/outbox state.
 //!
 //! Retained history lives in local SQLite and remains available offline.
 //! Optional cloud sync stores privacy-reduced outbound snapshots and a
 //! separate remote cache; it never mixes downloaded rows into local history.
-//! [`legacy`] supports read-only import from older `history.sqlite` files and
-//! JSON backups.
 //!
 //! A write merge persists retained local history and sync outbox changes in
 //! one transaction. Read-only merges do not touch either. Remote snapshots
 //! are cached separately and never become upload candidates.
 
-pub mod backup;
-pub mod legacy;
 pub mod migrate;
 mod sync_store;
-
-pub use backup::{
-    BackupFile, BackupHarnessState, LOCAL_DEVICE_ID, backup_path, export_backup, parse_backup,
-    write_backup,
-};
-pub use legacy::{ImportBucket, ImportOutcome, import_into, read_backup_file, read_legacy_sqlite};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,10 +42,6 @@ pub enum StoreError {
     /// The database carries a schema version newer than this build (the TS
     /// local store's "Unsupported usage history schema" guard, history.ts:24).
     UnsupportedSchema(i64),
-    /// `Not a tokenwhor backup file` (TS `parseBackup`, backup.ts:35).
-    NotABackup,
-    /// `nothing to import at <path>` (TS import.ts:46).
-    MissingSource(PathBuf),
     InvalidSyncResponse(String),
     CloudConfig(String),
     CloudBindingChanged,
@@ -71,10 +57,6 @@ impl std::fmt::Display for StoreError {
                 f,
                 "Unsupported usage history schema: version {version} is newer than this build"
             ),
-            StoreError::NotABackup => f.write_str("Not a tokenwhor backup file"),
-            StoreError::MissingSource(path) => {
-                write!(f, "nothing to import at {}", path.display())
-            }
             StoreError::InvalidSyncResponse(message) => {
                 write!(f, "Invalid sync response: {message}")
             }
@@ -116,9 +98,8 @@ impl From<serde_json::Error> for StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Where tokenwhor-rs keeps files it writes locally: the history database and
-/// the backups directory (TS `dataDir`, paths.ts:5, kept for the env override)
-/// — on the platform's application-data directory, not the TS `~/.local/share`
-/// location: `~/Library/Application Support/tokenwhor-rs/` on macOS.
+/// local settings — on the platform's application-data directory:
+/// `~/Library/Application Support/tokenwhor-rs/` on macOS.
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("TOKENWHOR_DATA_DIR") {
         return PathBuf::from(dir);
@@ -157,31 +138,14 @@ fn platform_data_dir(home: PathBuf) -> PathBuf {
     }
 }
 
-/// The history database itself. Named `history-v2` so it never collides with
-/// the legacy `history.sqlite` [`legacy_history_path`] reads, even when
-/// `TOKENWHOR_DATA_DIR` points at the old tool's data directory.
+/// The local retained-history SQLite database.
 pub fn history_db_path() -> PathBuf {
     data_dir().join("history-v2.sqlite")
 }
 
-/// The old local database; only `import` reads it now (TS `historyPath`,
-/// history.ts:9).
-pub fn legacy_history_path() -> PathBuf {
-    let local = data_dir().join("history.sqlite");
-    if local.is_file() || std::env::var_os("TOKENWHOR_DATA_DIR").is_some() {
-        return local;
-    }
-    let old_base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(|p| PathBuf::from(p).join(".local/share"))
-        });
-    old_base
-        .map(|p| p.join("tokenwhor/history.sqlite"))
-        .filter(|p| p.is_file())
-        .unwrap_or(local)
+/// Current UTC wall-clock timestamp formatted in RFC 3339 with millisecond precision.
+pub fn iso_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 #[cfg(unix)]
@@ -635,45 +599,36 @@ impl HistoryDb {
         }
     }
 
-    /// Merge a scheduled scan and prepare its local summary and backup from
-    /// one SQLite snapshot. The inner result reports an error preparing the
-    /// summary or backup after the history and outbox were saved.
-    pub fn merge_for_sync(
-        &self,
-        results: Vec<HarnessResult>,
-    ) -> Result<Result<(DeviceSummary, BackupFile)>> {
+    /// Merge a scan and prepare its local summary from one SQLite snapshot.
+    /// The inner result reports an error preparing the summary after the
+    /// history and outbox were saved.
+    pub fn merge_for_sync(&self, results: Vec<HarnessResult>) -> Result<Result<DeviceSummary>> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let merged = self.merge_all_in_transaction(results, true)?;
-        let reports = self.export_backup(backup::iso_now()).and_then(|backup| {
-            let summary = self.write_sync_summary(merged, &backup)?;
-            Ok((summary, backup))
-        });
+        let summary = self
+            .read_all_state()
+            .and_then(|stored| self.write_sync_summary(merged, stored));
         tx.commit()?;
-        Ok(reports)
+        Ok(summary)
     }
 
     fn write_sync_summary(
         &self,
         mut sources: Vec<HarnessResult>,
-        backup: &BackupFile,
+        mut retained: IndexMap<String, StoredState>,
     ) -> Result<DeviceSummary> {
-        // Keep the enabled scans' diagnostics and use the exported SQLite
+        // Keep the enabled scans' diagnostics and use the stored SQLite
         // rows for every source's totals, including sources seen only in history.
-        let mut retained: BTreeMap<_, _> = backup
-            .harnesses
-            .iter()
-            .map(|(id, state)| (id.as_str(), state))
-            .collect();
-        let sessions = |state: &BackupHarnessState| {
+        let sessions = |state: StoredState| {
             state
                 .sessions
-                .iter()
-                .map(|(_, row)| row.session.clone())
+                .into_values()
+                .map(|row| row.session)
                 .collect()
         };
         for source in &mut sources {
             source.sessions = retained
-                .remove(source.id.as_str())
+                .shift_remove(source.id.as_str())
                 .map_or_else(Vec::new, sessions);
         }
         sources.extend(
@@ -681,8 +636,8 @@ impl HistoryDb {
                 .into_iter()
                 .filter(|(_, state)| !state.sessions.is_empty())
                 .map(|(id, state)| HarnessResult {
-                    id: HarnessId::new(id),
-                    name: id.to_string(),
+                    id: HarnessId::new(&id),
+                    name: id,
                     installed: false,
                     data_path: String::new(),
                     sessions: sessions(state),
@@ -824,12 +779,6 @@ impl HistoryDb {
         }
     }
 
-    /// The whole history as a backup document (TS `exportBackup`,
-    /// backup.ts:18 — `readAllState` plus the file envelope).
-    pub fn export_backup(&self, exported_at: String) -> Result<BackupFile> {
-        export_backup(self, exported_at)
-    }
-
     /// Close the connection (TS `close`, history-pg.ts:97).
     pub fn close(self) -> Result<()> {
         self.conn.close().map_err(|(_, err)| StoreError::Db(err))?;
@@ -883,27 +832,20 @@ mod scheduled_sync_tests {
     use tokenwhor_core::testing::{r, s};
 
     #[test]
-    fn scheduled_sync_includes_a_new_disabled_source_imported_while_it_waits() {
+    fn scheduled_sync_includes_a_new_disabled_source_merged_while_it_waits() {
         let dir = test_support::TempDir::new("scheduled-sync");
         let path = dir.path().join("history.sqlite");
         let mut sync = HistoryDb::open(&path).unwrap();
-        let importer = HistoryDb::open(&path).unwrap();
-        let import_tx =
-            Transaction::new_unchecked(&importer.conn, TransactionBehavior::Immediate).unwrap();
-        let imported = legacy::import_result(
-            "qwen".into(),
-            ImportBucket {
-                sessions: vec![s(150)],
-                at: 2000,
-                ..Default::default()
-            },
-        );
-        importer
-            .merge_all_in_transaction(vec![imported], true)
-            .unwrap();
+        let writer = HistoryDb::open(&path).unwrap();
+        let write_tx =
+            Transaction::new_unchecked(&writer.conn, TransactionBehavior::Immediate).unwrap();
+        let mut seeded = r(vec![s(150)], "qwen");
+        seeded.installed = false;
+        seeded.coverage = None;
+        writer.merge_all_in_transaction(vec![seeded], true).unwrap();
         assert!(sync.retained_session_sources().unwrap().is_empty());
 
-        // Release the import after sync has tried to start its transaction.
+        // Release the concurrent write after sync has tried to start its transaction.
         let timeout = Duration::from_secs(5);
         let (waiting, blocked) = mpsc::channel();
         let (committed, resume) = mpsc::channel();
@@ -920,27 +862,23 @@ mod scheduled_sync_tests {
                 .unwrap()
         });
         blocked.recv_timeout(timeout).unwrap();
-        import_tx.commit().unwrap();
+        write_tx.commit().unwrap();
         committed.send(()).unwrap();
 
-        let (summary, backup) = job.join().unwrap();
+        let summary = job.join().unwrap();
         assert_eq!(summary.sessions, 2);
         assert_eq!(summary.tokens, 250);
         assert_eq!(summary.harnesses_failed, 1);
         assert_eq!(summary.by_harness[0].id.as_str(), "qwen");
         assert_eq!(summary.by_harness[0].tokens, 150);
-        assert_eq!(importer.read_summary().unwrap().unwrap().summary, summary);
-        assert_eq!(
-            importer.export_backup(backup.exported_at.clone()).unwrap(),
-            backup
-        );
+        assert_eq!(writer.read_summary().unwrap().unwrap().summary, summary);
         assert!(
-            !importer
+            !writer
                 .last_successful_scans()
                 .unwrap()
                 .contains_key(&HarnessId::new("qwen"))
         );
-        assert_eq!(importer.pending_change_count().unwrap(), 2);
+        assert_eq!(writer.pending_change_count().unwrap(), 2);
     }
 
     #[test]

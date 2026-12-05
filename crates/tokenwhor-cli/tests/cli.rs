@@ -296,7 +296,7 @@ fn headless_reports_tolerate_a_closed_stdout_pipe() {
     use std::process::Stdio;
 
     let home = std::env::temp_dir().join(format!("tokenwhor-closed-pipe-{}", std::process::id()));
-    for report in ["--json", "--html", "--card"] {
+    for report in ["--json", "--card"] {
         let mut child = isolated_cli(&home)
             .args([report, "--no-history", "--offline", "--sources="])
             .stdout(Stdio::piped())

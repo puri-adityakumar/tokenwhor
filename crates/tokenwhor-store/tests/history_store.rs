@@ -9,13 +9,15 @@
 mod common;
 
 use common::TempDir;
+use rusqlite::Connection;
 use tokenwhor_core::history_merge::{StoredState, empty_state};
+use tokenwhor_core::summary::summarize;
 use tokenwhor_core::testing::{r, r_with, s};
 use tokenwhor_core::types::{
     AccountRef, AccountSource, CostSource, CoverageStatus, HarnessResult, ModelBasis, ModelUsage,
     QuotaSnapshot, QuotaSource, QuotaUnit, SessionUsage, TokenBreakdown,
 };
-use tokenwhor_store::{HistoryDb, MemoryHistory};
+use tokenwhor_store::{HistoryDb, MemoryHistory, StoreError, data_dir};
 
 #[test]
 fn last_successful_scans_survive_failure_and_reopen() {
@@ -541,4 +543,108 @@ fn stored_rows_round_trip_through_the_database() {
     // The persisted whitelist: no titles, no project paths.
     assert_eq!(row.session.name, "Retained session");
     assert_eq!(row.session.project, "");
+}
+
+#[test]
+fn the_totals_summary_round_trips() {
+    let dir = TempDir::new("summary");
+    let db = HistoryDb::open(&dir.path().join("history-v2.sqlite")).expect("open");
+    assert_eq!(db.read_summary().expect("read"), None, "no summary yet");
+
+    let results = vec![r(vec![s(100), s(50)], "codex")];
+    let summary = summarize(&results, 1_780_000_000_000);
+    db.write_summary(&summary).expect("write");
+    let stored = db.read_summary().expect("read").expect("present");
+    assert_eq!(stored.summary, summary);
+    assert!(stored.updated_at > 0, "sync time recorded");
+
+    // A second write replaces, not duplicates (single row, id = 1).
+    db.write_summary(&summary).expect("write again");
+    assert_eq!(
+        db.read_summary().expect("read").expect("present").summary,
+        summary
+    );
+}
+
+#[test]
+fn opening_creates_a_private_database_and_applying_migrations_twice_does_nothing() {
+    let dir = TempDir::new("open");
+    let nested = dir.path().join("deep").join("tokenwhor-rs");
+    let path = nested.join("history-v2.sqlite");
+
+    let db = HistoryDb::open(&path).expect("open");
+    db.merge(r(vec![s(100)], "codex"), true).expect("merge");
+    db.close().expect("close");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&nested)
+            .expect("dir")
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700, "the data directory is private");
+        let file_mode = std::fs::metadata(&path).expect("file").permissions().mode();
+        assert_eq!(file_mode & 0o777, 0o600, "the database is private");
+    }
+
+    // Reopening applies nothing new and keeps the data.
+    let conn = Connection::open(&path).expect("raw open");
+    assert!(
+        tokenwhor_store::migrate::migrate(&conn)
+            .expect("migrate")
+            .is_empty()
+    );
+    drop(conn);
+    let again = HistoryDb::open(&path).expect("reopen");
+    assert_eq!(again.read_state("codex").expect("state").sessions.len(), 1);
+}
+
+#[test]
+fn open_if_present_distinguishes_missing_from_existing() {
+    let dir = TempDir::new("if-present");
+    let path = dir.path().join("history-v2.sqlite");
+    assert!(HistoryDb::open_if_present(&path).expect("check").is_none());
+
+    drop(HistoryDb::open(&path).expect("create"));
+    assert!(HistoryDb::open_if_present(&path).expect("check").is_some());
+}
+
+#[test]
+fn a_database_from_a_newer_build_refuses_to_open() {
+    let dir = TempDir::new("future");
+    let path = dir.path().join("history-v2.sqlite");
+    let conn = Connection::open(&path).expect("open");
+    conn.execute_batch(
+        "create table tw_migrations (version integer primary key, applied_at integer not null default 0);
+         insert into tw_migrations (version) values (99);",
+    )
+    .expect("seed");
+    drop(conn);
+
+    match HistoryDb::open(&path) {
+        Err(StoreError::UnsupportedSchema(99)) => {}
+        Err(other) => panic!("expected UnsupportedSchema(99), got {other}"),
+        Ok(_) => panic!("a newer database must refuse to open"),
+    }
+}
+
+/// The plan's data dir: `~/Library/Application Support/tokenwhor-rs` on
+/// macOS. Skipped when the env override is set (a developer machine).
+#[test]
+fn the_data_dir_is_the_platform_application_support_dir() {
+    if std::env::var_os("TOKENWHOR_DATA_DIR").is_some() {
+        return;
+    }
+    let dir = data_dir();
+    #[cfg(target_os = "macos")]
+    assert!(dir.ends_with(std::path::Path::new(
+        "Library/Application Support/tokenwhor-rs"
+    )));
+    #[cfg(not(target_os = "macos"))]
+    assert!(dir.ends_with(std::path::Path::new("tokenwhor-rs")));
+    assert!(
+        tokenwhor_store::history_db_path().starts_with(&dir),
+        "the history db lives under the data dir"
+    );
 }

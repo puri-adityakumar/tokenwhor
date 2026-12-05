@@ -1,8 +1,7 @@
 //! Entry point for the headless CLI and interactive terminal viewer.
 //!
-//! Flow mirrors `apps/cli/src/index.tsx`: subcommands first, then the viewer
-//! flags (validation → env → unknown-source guard → help/html/json/card →
-//! interactive).
+//! Subcommands first, then the viewer flags (validation → env →
+//! unknown-source guard → json/card → interactive).
 
 use clap::Parser;
 use crossterm::tty::IsTty;
@@ -25,8 +24,6 @@ fn main() {
     };
     let code = match command {
         Command::Sync { rest } => tokenwhor_cli::commands::sync::run_sync(&rest),
-        Command::Import { path } => tokenwhor_cli::commands::import::run_import(path),
-        Command::Service { rest } => tokenwhor_cli::commands::service::run_service(&rest),
         Command::Cloud { rest } => tokenwhor_cli::commands::cloud::run_cloud(&rest),
         Command::Device { rest } => tokenwhor_cli::commands::cloud::run_device(&rest),
     };
@@ -71,17 +68,6 @@ fn run_viewer(cli: &Cli) {
         .ok()
         .flatten();
     args.local_sources = saved.as_ref().map(|p| p.sources.clone());
-    if args.html {
-        // ONE self-contained file: data inlined as JSON, charts as
-        // hand-written SVG, theme as CSS custom properties. No CDN, no build
-        // step, no `fetch` — so it works from `file://` on a machine with no
-        // network, the same guarantee the TUI makes about the data itself.
-        if let Err(err) = tokenwhor_cli::web::run_html(&args) {
-            eprintln!("tokenwhor: {err}");
-            std::process::exit(1);
-        }
-        std::process::exit(0);
-    }
 
     if args.json {
         match tokenwhor_cli::stats_service::run_json(&args).and_then(|mut document| {

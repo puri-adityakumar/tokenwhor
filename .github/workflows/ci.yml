@@ -31,8 +31,6 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Install Linux native build dependencies
-        run: bash .github/native/install-linux-build-deps.sh
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: cargo clippy

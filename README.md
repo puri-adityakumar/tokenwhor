@@ -1,11 +1,9 @@
 # tokenwhor
 
-Tokenwhor is a local-first Rust CLI for tracking token usage and cost across
-18 AI coding harnesses. Explore usage in the terminal, in the desktop dashboard,
-or from the system tray. Export usage as JSON, an ANSI stats card, or
-a self-contained HTML report.
-
-**Beta · `0.1.0-beta.1`**
+Tokenwhor is a local-first Rust tool for tracking token usage and cost across
+18 AI coding harnesses. Explore usage in the terminal UI, in the macOS desktop
+dashboard, or from the macOS menu bar. Export usage as JSON or an ANSI stats
+card.
 
 ## Install from source
 
@@ -19,24 +17,28 @@ tokenwhor-rs --setup
 ```
 
 Choose **Use locally** to open the terminal dashboard, or run `tokenwhor-rs`
-directly. **Choose sources** prints a command that scans only the selected
-harnesses. In the dashboard, press `2` for Graphs, `[` and `]` to switch
-charts, or `?` for keyboard shortcuts. The Health view shows scan status
-and data coverage.
+directly. In the dashboard, press `2` for Graphs, `[` and `]` to switch charts,
+or `?` for keyboard shortcuts. The Health view shows scan status and data
+coverage.
 
 | Command | What it does |
 | --- | --- |
 | `tokenwhor-rs --watch` | Refresh the dashboard every 30 seconds |
 | `tokenwhor-rs --json --days 7` | Print seven days of aggregate usage as JSON |
 | `tokenwhor-rs --card` | Print an ANSI stats card |
-| `tokenwhor-rs --html --out usage.html` | Write a standalone HTML report |
-| `tokenwhor-rs sync` | Scan all sources, retain usage, and refresh the local summary and backup |
-| `tokenwhor-rs import PATH` | Import a JSON backup or legacy SQLite history |
-| `tokenwhor-rs service install` | Schedule sync with launchd on macOS |
+| `tokenwhor-rs sync` | Scan all sources, retain usage, and sync if cloud is connected |
+| `tokenwhor-rs cloud status` | Show local cloud sync state (or `--remote` for server stats) |
 
 Run `tokenwhor-rs --help` for the available flags and subcommands.
 
-## Desktop dashboard and tray widget
+## macOS desktop dashboard and menu-bar widget
+
+```sh
+./scripts/install-macos.sh
+open ~/Applications/Tokenwhor.app
+```
+
+Or run directly from Cargo:
 
 ```sh
 cargo install --locked --path crates/tokenwhor-desktop
@@ -44,17 +46,13 @@ tokenwhor-desktop
 tokenwhor-desktop --menu-bar
 ```
 
-The first command after installation opens the dashboard. The second puts the
-stepped mark in the macOS menu bar, Windows notification area, or Linux
-system tray. Click the mark to see this device’s usage. **Inspect** opens the
+The first command opens the dashboard. The second puts the stepped mark in the
+macOS menu bar. Click the mark to see this Mac’s usage. **Inspect** opens the
 selected harness and **Dashboard** opens the overview. Both modes accept
 `--offline`, `--no-history`, `--device`, and `--sources`.
 
-On Linux, the dashboard uses Vulkan with X11 or Wayland. The widget also
-needs a desktop panel that hosts StatusNotifierItem icons, such as KDE Plasma
-or XFCE with the Status Tray plugin. See the [Ubuntu build dependencies](.github/native/install-linux-build-deps.sh).
-On Windows, build with the MSVC Rust toolchain and Windows SDK. If the shader
-compiler is outside your PATH, set `GPUI_FXC_PATH` to the SDK’s `fxc.exe`.
+Auto-refresh on window reopen defaults to **3 hours** and can be changed in
+**Settings → Connection**.
 
 The terminal starts with the last seven days. Press `f` to change the totals
 range, `m` to cycle graph metrics, and `x` to cycle token sources. Press `p`
@@ -90,9 +88,8 @@ Enrolled devices sync on viewer use or explicit `sync`. Select `--device this`,
 copies of the same source logs on two devices can count twice.
 
 Sync snapshots omit prompts, session titles, project paths and raw account or
-session identifiers. Usage totals and derived identifiers are visible to the
-server and enrolled devices. The server can also publish aggregate JSON and
-SVG cards when public sharing is enabled.
+session identifiers. Usage totals and derived identifiers are visible only to
+your self-hosted server and enrolled devices.
 
 ## Development
 
@@ -111,6 +108,6 @@ against a disposable PostgreSQL database.
 
 Run `./scripts/install-macos.sh` from this checkout to build, ad-hoc sign and install `~/Applications/Tokenwhor.app`. Open the app from Finder or run `open ~/Applications/Tokenwhor.app`.
 
-The desktop app and plain interactive `tokenwhor-rs` guide you through storage, agent discovery and your local profile. To recover a missing source, choose **Add or locate an agent** and supply the agent’s data file or folder. A detected location can have no sessions yet. If earlier local history is present, the Profile step offers to import it. Review your choices before saving or enrolling.
+The desktop app and plain interactive `tokenwhor-rs` guide you through storage, agent discovery and your local profile. To recover a missing source, choose **Add or locate an agent** and supply the agent’s data file or folder. A detected location can have no sessions yet. Review your choices before saving or enrolling.
 
 Reopen setup through **Settings** on desktop, **F2** in the terminal dashboard, or `tokenwhor-rs --setup`. Explicit viewer flags, noninteractive reports, subcommands and the menu-bar widget keep their direct entry points.

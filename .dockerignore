@@ -1,7 +1,5 @@
 .git
-.zcode
 target
-reference
 **/node_modules
 **/.env
 **/.env.*
@@ -9,9 +7,7 @@ reference
 **/*.sqlite
 **/*.sqlite-*
 **/*.db
-**/cloud-device.json
-**/backup
 **/*.db-*
-**/usage.html
+**/cloud-device.json
 **/usage.json
 **/sync.log

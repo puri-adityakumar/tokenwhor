@@ -1,21 +1,19 @@
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod data;
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod native;
 #[cfg(target_os = "macos")]
 mod status;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-mod tray;
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod view;
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn main() {
     native::run();
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(target_os = "macos"))]
 fn main() {
-    eprintln!("tokenwhor-desktop is available on macOS, Windows and Linux.");
+    eprintln!("tokenwhor-desktop is available on macOS.");
     std::process::exit(1);
 }

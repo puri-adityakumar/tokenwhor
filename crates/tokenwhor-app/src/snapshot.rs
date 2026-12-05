@@ -3,7 +3,7 @@
 use chrono::{Days, Local, TimeZone};
 use tokenwhor_core::aggregate::{aggregate, clip_sessions_to_range, sessions_since};
 use tokenwhor_core::types::{HarnessId, HarnessResult, SessionUsage};
-use tokenwhor_store::backup::iso_now;
+use tokenwhor_store::iso_now;
 
 use crate::load::{HostedInfo, LoadedHistory, SourceHealth, load_for_view};
 use crate::stats::{FlexStats, compute_stats};

@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use tokenwhor_core::format::fmt_tokens;
-use tokenwhor_store::{HistoryDb, backup_path, data_dir, write_backup};
+use tokenwhor_store::{HistoryDb, data_dir, iso_now};
 
 use crate::commands::device_name;
 use crate::load::load_for_sync;
@@ -23,9 +23,9 @@ fn scan_timeout(rest: &[String]) -> Option<u64> {
         .map(|n| n.ceil() as u64)
 }
 
-/// Scan enabled harnesses, merge into this machine's history, publish the
-/// totals summary and refresh the local backup. The local merge/outbox is
-/// transactional; a later backup or cloud failure leaves that history saved.
+/// Scan enabled harnesses, merge into this machine's history, and publish the
+/// totals summary. The local merge/outbox is transactional; a later cloud
+/// failure leaves that history saved.
 pub fn run_sync(rest: &[String]) -> i32 {
     if rest
         .iter()
@@ -42,17 +42,10 @@ pub fn run_sync(rest: &[String]) -> i32 {
             return 1;
         }
     };
-    let (summary, backup) = match load_for_sync(&db, scan_timeout(rest)) {
-        Ok(reports) => reports,
+    let summary = match load_for_sync(&db, scan_timeout(rest)) {
+        Ok(summary) => summary,
         Err(err) => {
             eprintln!("tokenwhor: {err}");
-            return 1;
-        }
-    };
-    let path = match write_backup(&backup, &backup_path()) {
-        Ok(path) => path,
-        Err(err) => {
-            eprintln!("tokenwhor: local history saved; backup write failed: {err}");
             return 1;
         }
     };
@@ -75,7 +68,7 @@ pub fn run_sync(rest: &[String]) -> i32 {
     let active = summary.by_harness.len();
     println!(
         "{} synced {} sessions, {} harnesses, {} tokens to {} in {seconds:.1}s",
-        tokenwhor_store::backup::iso_now(),
+        iso_now(),
         summary.sessions,
         active,
         fmt_tokens(summary.tokens as f64),
@@ -92,6 +85,5 @@ pub fn run_sync(rest: &[String]) -> i32 {
             summary.harnesses_failed
         );
     }
-    println!("  backup: {}", path.display());
     0
 }

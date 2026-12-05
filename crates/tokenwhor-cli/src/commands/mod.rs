@@ -2,11 +2,9 @@
 //! enrollment and administration.
 
 pub mod cloud;
-pub mod import;
-pub mod service;
 pub mod sync;
 
-/// This machine's display name in `sync`/`import` output, where the TS tool
+/// This machine's display name in `sync` output, where the TS tool
 /// printed the enrolled device's name. Short hostname, or "this device" when
 /// even that cannot be asked (never fails the command over a label).
 pub fn device_name() -> String {

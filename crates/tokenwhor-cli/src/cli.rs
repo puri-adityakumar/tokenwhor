@@ -6,7 +6,6 @@
 //! error TEXTS and exit codes match the TS tool, not clap's defaults.
 
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
 use tokenwhor_core::types::{HARNESS_IDS, HarnessId};
 
 /// The registry every `--sources` name is checked against (TS `VALID`).
@@ -19,11 +18,6 @@ pub enum Command {
     /// Scan every harness, merge into local history, publish totals.
     #[command(trailing_var_arg = true, allow_hyphen_values = true)]
     Sync { rest: Vec<String> },
-    /// Copy earlier history (old history.sqlite or a backup .json) in.
-    Import { path: Option<PathBuf> },
-    /// Sync at login and on a schedule (launchd on macOS).
-    #[command(trailing_var_arg = true, allow_hyphen_values = true)]
-    Service { rest: Vec<String> },
     /// Manage opt-in cloud synchronization and enrolled devices.
     #[command(trailing_var_arg = true, allow_hyphen_values = true)]
     Cloud { rest: Vec<String> },
@@ -60,15 +54,6 @@ pub struct Cli {
     /// Print the shareable stats card and exit (screenshot bait).
     #[arg(long = "card", alias = "flex")]
     pub card: bool,
-
-    /// Emit a single self-contained HTML report and exit.
-    #[arg(long = "html", alias = "web")]
-    pub html: bool,
-
-    /// Write the HTML report to this path instead of stdout.
-    /// An empty value (a bare `--out`) means stdout, as in the TS tool.
-    #[arg(short = 'o', long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
-    pub out: Option<String>,
 
     /// Only include the last n days.
     #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "")]
@@ -129,10 +114,6 @@ pub struct CliArgs {
     pub setup: bool,
     /// render only the shareable stats card, no TUI chrome
     pub card: bool,
-    /// emit a single self-contained HTML report to stdout
-    pub html: bool,
-    /// write the HTML report to this path instead of stdout
-    pub out: Option<String>,
     pub days: Option<u64>,
     /// terminal width for --card
     pub width: Option<u64>,
@@ -214,7 +195,6 @@ pub fn parse_args(cli: &Cli) -> CliArgs {
         setup: cli.setup,
         card: cli.card,
         device: cli.device.clone(),
-        html: cli.html,
         ..CliArgs::default()
     };
     args.days = positive(cli.days.as_deref(), "--days", &mut args.validation_errors);
@@ -224,12 +204,6 @@ pub fn parse_args(cli: &Cli) -> CliArgs {
         "--scan-timeout",
         &mut args.validation_errors,
     );
-    // A bare `--out` parses as "" — the TS argv[++i] undefined case — and an
-    // empty out means stdout there (`if (args.out)`).
-    args.out = match cli.out.as_deref() {
-        Some("") | None => None,
-        Some(path) => Some(path.to_string()),
-    };
     args.offline = cli.offline;
     args.no_history = cli.no_history;
     if args.device.is_empty() {
@@ -272,8 +246,6 @@ mod tests {
             "--json",
             "--watch",
             "--card",
-            "--out",
-            "report.html",
             "--days=7",
             "--width",
             "100",
@@ -282,7 +254,6 @@ mod tests {
             "--sources=zcode,claude",
         ]);
         assert!(args.json && args.watch && args.card && args.offline);
-        assert_eq!(args.out.as_deref(), Some("report.html"));
         assert_eq!(args.days, Some(7));
         assert_eq!(args.width, Some(100));
         assert_eq!(args.scan_timeout_ms, Some(5000));
@@ -296,19 +267,9 @@ mod tests {
 
     #[test]
     fn aliases_match_the_ts_surface() {
-        let args = parse(&[
-            "-w",
-            "--flex",
-            "--web",
-            "--only",
-            "pi",
-            "--no-history",
-            "-o",
-            "x.html",
-        ]);
-        assert!(args.watch && args.card && args.html && args.no_history);
+        let args = parse(&["-w", "--flex", "--only", "pi", "--no-history"]);
+        assert!(args.watch && args.card && args.no_history);
         assert!(!args.offline);
-        assert_eq!(args.out.as_deref(), Some("x.html"));
         assert_eq!(
             args.only.as_deref().map(|v| v[0].as_str().to_string()),
             Some("pi".to_string())
