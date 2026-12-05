@@ -1,0 +1,20 @@
+# Render Blueprint for tokenwhor-server (self-hosted single-owner sync API).
+# Pair with a PostgreSQL database (such as Neon) and set DATABASE_URL + OWNER_TOKEN in Render.
+services:
+  - type: web
+    name: tokenwhor-server
+    runtime: docker
+    dockerfilePath: ./crates/tokenwhor-server/Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: BIND
+        value: 0.0.0.0
+      - key: DATABASE_URL
+        sync: false
+      - key: OWNER_TOKEN
+        sync: false
+      - key: PUBLIC_SHARING
+        value: "false"

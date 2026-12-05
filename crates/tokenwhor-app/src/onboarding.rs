@@ -323,7 +323,7 @@ impl Wizard {
         if let Some(field) = &self.editing {
             return match field {
                 Field::Url => "HTTPS sync server URL".into(),
-                Field::Token => "Owner token (hidden)".into(),
+                Field::Token => "Owner token or pairing code (hidden)".into(),
                 Field::Device => "Device name".into(),
                 Field::Username => "Local username (optional)".into(),
                 Field::Photo => "Local image file path (optional)".into(),
@@ -492,9 +492,9 @@ impl Wizard {
                         add(&format!("Server URL   {}", self.url), Edit(Field::Url));
                         add(
                             if self.token.is_empty() {
-                                "Enter owner token"
+                                "Enter owner token or pairing code"
                             } else {
-                                "Owner token   ••••••"
+                                "Owner token / code   ••••••"
                             },
                             Edit(Field::Token),
                         );
@@ -605,7 +605,7 @@ impl Wizard {
                 if self.storage == Storage::Connect
                     && (self.url.trim().is_empty() || self.token.trim().is_empty()) =>
             {
-                return Err("Enter a server URL and owner token first.".into());
+                return Err("Enter a server URL and owner token or pairing code first.".into());
             }
             Action::Go(p) => {
                 self.page = p;
@@ -727,7 +727,7 @@ impl Wizard {
                 self.url = value;
             }
             Some(Field::Token) if !value.is_ascii() => {
-                return Err("Enter the owner token as plain ASCII text.".into());
+                return Err("Enter the owner token or pairing code as plain ASCII text.".into());
             }
             Some(Field::Token) => self.token = value,
             None => {}
@@ -750,7 +750,7 @@ impl Wizard {
                 return Err("Enrollment requires networking and retained history.".into());
             }
             if self.url.is_empty() || self.token.is_empty() {
-                return Err("Enter a server URL and owner token first.".into());
+                return Err("Enter a server URL and owner token or pairing code first.".into());
             }
             crate::sync::validate_enrollment(&self.url, &self.prefs.device).map_err(|(_, e)| e)?;
         } else if disconnect && self.no_history {

@@ -1,31 +1,31 @@
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::{
     env,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokenwhor_core::types::TokenBreakdown;
 use tokenwhor_sync::protocol::{
-    ChangeAck, DeviceInfo, DevicesResponse, ENROLLMENT_ATTEMPT_HEADER, ENROLLMENT_FLOOR_HEADER,
-    EnrollRequest, Enrollment, PROTOCOL_VERSION, PullResponse, PushRequest, PushResponse,
-    RemoteChange, RenameRequest, SyncChange, UsageSnapshot, parse_enrollment_attempt,
+    AccountStatusResponse, ChangeAck, CreatePairingCodeRequest, DeviceDetailResponse, DeviceInfo,
+    DeviceSummary, DevicesResponse, ENROLLMENT_ATTEMPT_HEADER, ENROLLMENT_FLOOR_HEADER,
+    EnrollRequest, Enrollment, PAIRING_CODE_ALPHABET, PAIRING_CODE_LEN, PROTOCOL_VERSION,
+    PairingCodeCreated, PairingCodeInfo, PairingCodesResponse, PullResponse, PushRequest,
+    PushResponse, RemoteChange, RenameRequest, RevokedPairingCodeResponse, SyncChange,
+    UsageSnapshot, normalize_pairing_code, parse_enrollment_attempt,
 };
 use tokenwhor_sync::snapshot::{valid_snapshot, valid_snapshot_key};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::{
     Client, Config, NoTls, Transaction,
     config::{Host, SslMode},
@@ -36,6 +36,11 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_NAME: usize = 80;
 const PULL_LIMIT: i64 = 200;
+const IDLE_PING_AFTER: Duration = Duration::from_secs(30);
+const DEFAULT_PAIRING_TTL_SECS: i64 = 300;
+const MIN_PAIRING_TTL_SECS: i64 = 60;
+const MAX_PAIRING_TTL_SECS: i64 = 900;
+const MAX_ACTIVE_PAIRING_CODES: i64 = 20;
 
 fn database_config(database_url: &str) -> Result<Config, String> {
     let mut config = database_url
@@ -132,14 +137,41 @@ fn pin_plaintext_hosts(config: Config) -> Result<Config, String> {
     Ok(pinned)
 }
 
+struct DbSlot {
+    client: Client,
+    last_used: Instant,
+}
+
+async fn open_client(config: &Config) -> Result<Client, String> {
+    if config.get_ssl_mode() == SslMode::Disable {
+        let (client, connection) = config
+            .connect(NoTls)
+            .await
+            .map_err(|_| "could not connect to PostgreSQL".to_string())?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(client)
+    } else {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (client, connection) = config
+            .connect(MakeRustlsConnect::with_webpki_roots())
+            .await
+            .map_err(|_| "could not connect to PostgreSQL over verified TLS".to_string())?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(client)
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
-    pool: Arc<Mutex<Client>>,
+    db_config: Arc<Config>,
+    db: Arc<Mutex<Option<DbSlot>>>,
     owner_hash: Vec<u8>,
     public_slug: Option<String>,
-    connected: Arc<AtomicBool>,
-    disconnected: Arc<Notify>,
-    public_cache: Arc<Mutex<Option<(std::time::Instant, PublicStats)>>>,
+    public_cache: Arc<Mutex<Option<(Instant, PublicStats)>>>,
 }
 
 impl AppState {
@@ -159,39 +191,8 @@ impl AppState {
             return Err("PUBLIC_SLUG must be 1-80 ASCII letters, digits, or hyphens".into());
         }
         let config = database_config(database_url)?;
-        let connected = Arc::new(AtomicBool::new(true));
-        let disconnected = Arc::new(Notify::new());
-        let client = if config.get_ssl_mode() == SslMode::Disable {
-            let (client, connection) = config
-                .connect(NoTls)
-                .await
-                .map_err(|_| "could not connect to PostgreSQL".to_string())?;
-            let health = connected.clone();
-            let notify = disconnected.clone();
-            tokio::spawn(async move {
-                let _ = connection.await;
-                health.store(false, Ordering::Release);
-                notify.notify_one();
-            });
-            client
-        } else {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let (client, connection) = config
-                .connect(MakeRustlsConnect::with_webpki_roots())
-                .await
-                .map_err(|_| "could not connect to PostgreSQL over verified TLS".to_string())?;
-            let health = connected.clone();
-            let notify = disconnected.clone();
-            tokio::spawn(async move {
-                let _ = connection.await;
-                health.store(false, Ordering::Release);
-                notify.notify_one();
-            });
-            client
-        };
-        let pool = Arc::new(Mutex::new(client));
+        let mut client = open_client(&config).await?;
         {
-            let mut client = pool.lock().await;
             let tx = client
                 .transaction()
                 .await
@@ -206,7 +207,7 @@ impl AppState {
                 .await
                 .map_err(|_| "could not read server schema version")?
                 .get(0);
-            if version > 2 {
+            if version > 3 {
                 return Err("server schema is newer than this binary".into());
             }
             for statement in [
@@ -224,16 +225,32 @@ impl AppState {
                 tx.batch_execute(
                     "ALTER TABLE devices ADD COLUMN enrollment_attempt bigint NOT NULL DEFAULT 0
                          CHECK (enrollment_attempt >= 0);
-                     INSERT INTO server_migrations(version) VALUES(2)",
+                     INSERT INTO server_migrations(version) VALUES(2) ON CONFLICT DO NOTHING",
                 )
                 .await
                 .map_err(|_| "could not migrate enrollment ordering")?;
+            }
+            if version < 3 {
+                tx.batch_execute(
+                    "CREATE TABLE IF NOT EXISTS pairing_codes (
+                         id text PRIMARY KEY,
+                         code_hash bytea NOT NULL UNIQUE,
+                         created_at bigint NOT NULL,
+                         expires_at bigint NOT NULL,
+                         used_at bigint,
+                         used_device_id text REFERENCES devices(id)
+                     );
+                     INSERT INTO server_migrations(version) VALUES(3) ON CONFLICT DO NOTHING",
+                )
+                .await
+                .map_err(|_| "could not migrate pairing codes")?;
             }
             for statement in [
                 "SELECT id,cursor FROM account_state LIMIT 0",
                 "SELECT id,name,token_hash,revoked,last_sync_at,enrollment_attempt FROM devices LIMIT 0",
                 "SELECT device_id,key,revision,snapshot FROM session_state LIMIT 0",
                 "SELECT cursor,device_id,key,revision,snapshot FROM change_log LIMIT 0",
+                "SELECT id,code_hash,created_at,expires_at,used_at,used_device_id FROM pairing_codes LIMIT 0",
             ] {
                 tx.query(statement, &[])
                     .await
@@ -250,39 +267,140 @@ impl AppState {
                 .map_err(|_| "could not commit schema migration")?;
         }
         Ok(Self {
-            pool,
+            db_config: Arc::new(config),
+            db: Arc::new(Mutex::new(Some(DbSlot {
+                client,
+                last_used: Instant::now(),
+            }))),
             owner_hash: hash(owner_token.as_bytes()),
             public_slug,
-            connected,
-            disconnected,
             public_cache: Arc::new(Mutex::new(None)),
         })
+    }
+
+    async fn acquire_db(&self) -> ApiResult<DbLease<'_>> {
+        let mut guard = self.db.lock().await;
+        if let Some(existing) = guard.as_mut()
+            && (existing.client.is_closed()
+                || (existing.last_used.elapsed() >= IDLE_PING_AFTER
+                    && existing.client.simple_query("").await.is_err()))
+        {
+            *guard = None;
+        }
+        let client = match guard.take() {
+            Some(slot) => slot.client,
+            None => open_client(&self.db_config)
+                .await
+                .map_err(|_| unavailable())?,
+        };
+        Ok(DbLease {
+            guard,
+            config: Arc::clone(&self.db_config),
+            primary: Some(client),
+            primary_failed: false,
+            retry: None,
+        })
+    }
+}
+
+struct DbLease<'a> {
+    guard: MutexGuard<'a, Option<DbSlot>>,
+    config: Arc<Config>,
+    primary: Option<Client>,
+    primary_failed: bool,
+    retry: Option<Client>,
+}
+
+impl DbLease<'_> {
+    async fn transaction(&mut self) -> ApiResult<Transaction<'_>> {
+        if let Some(client) = self.primary.as_mut()
+            && let Ok(tx) = client.transaction().await
+        {
+            return Ok(tx);
+        }
+        self.primary_failed = true;
+        let fresh = open_client(&self.config).await.map_err(|_| unavailable())?;
+        self.retry = Some(fresh);
+        self.retry
+            .as_mut()
+            .expect("retry client initialized")
+            .transaction()
+            .await
+            .map_err(|_| unavailable())
+    }
+
+    async fn ping(&mut self) -> ApiResult<()> {
+        if let Some(client) = self.primary.as_ref()
+            && client.simple_query("SELECT 1").await.is_ok()
+        {
+            return Ok(());
+        }
+        self.primary = None;
+        self.primary_failed = true;
+        let fresh = open_client(&self.config).await.map_err(|_| unavailable())?;
+        if fresh.simple_query("SELECT 1").await.is_err() {
+            return Err(unavailable());
+        }
+        self.retry = Some(fresh);
+        Ok(())
+    }
+}
+
+impl Drop for DbLease<'_> {
+    fn drop(&mut self) {
+        let candidate = self.retry.take().or_else(|| {
+            (!self.primary_failed)
+                .then(|| self.primary.take())
+                .flatten()
+        });
+        if let Some(client) = candidate
+            && !client.is_closed()
+        {
+            *self.guard = Some(DbSlot {
+                client,
+                last_used: Instant::now(),
+            });
+        }
     }
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/v1/status", get(account_status))
         .route("/v1/enroll", post(enroll))
         .route("/v1/push", post(push))
         .route("/v1/pull", get(pull))
         .route("/v1/devices", get(devices))
         .route(
             "/v1/devices/{id}",
-            patch(rename_device).delete(revoke_device),
+            get(device_detail)
+                .patch(rename_device)
+                .delete(revoke_device),
         )
+        .route(
+            "/v1/pairing-codes",
+            get(list_pairing_codes).post(create_pairing_code),
+        )
+        .route("/v1/pairing-codes/{id}", delete(revoke_pairing_code))
         .route("/api/public/{slug}/stats", get(public_stats))
         .route("/api/public/{slug}/card.svg", get(public_card))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
 
-async fn health(State(s): State<AppState>) -> StatusCode {
-    if s.connected.load(Ordering::Acquire) {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
+#[derive(Deserialize)]
+struct HealthQuery {
+    #[serde(default)]
+    db: bool,
+}
+
+async fn health(State(s): State<AppState>, Query(q): Query<HealthQuery>) -> ApiResult<StatusCode> {
+    if q.db {
+        let mut lease = s.acquire_db().await?;
+        lease.ping().await?;
     }
+    Ok(StatusCode::OK)
 }
 
 #[derive(Debug)]
@@ -305,6 +423,18 @@ fn unauthorized() -> ApiError {
 fn conflict() -> ApiError {
     ApiError(StatusCode::CONFLICT, "revision conflict")
 }
+fn not_found() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "not found")
+}
+fn unavailable() -> ApiError {
+    ApiError(StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+}
+fn too_many_requests() -> ApiError {
+    ApiError(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many active pairing codes",
+    )
+}
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -320,18 +450,38 @@ fn random_hex(n: usize) -> Result<String, ApiError> {
     getrandom::fill(&mut b).map_err(|_| internal())?;
     Ok(hex::encode(b))
 }
-fn bearer(headers: &HeaderMap) -> ApiResult<Vec<u8>> {
+fn random_pairing_code() -> Result<String, ApiError> {
+    let mut b = [0u8; PAIRING_CODE_LEN];
+    getrandom::fill(&mut b).map_err(|_| internal())?;
+    let chars: Vec<char> = b
+        .iter()
+        .map(|byte| PAIRING_CODE_ALPHABET[(byte & 0x1f) as usize] as char)
+        .collect();
+    Ok(format!(
+        "{}-{}-{}",
+        chars[0..4].iter().collect::<String>(),
+        chars[4..8].iter().collect::<String>(),
+        chars[8..12].iter().collect::<String>()
+    ))
+}
+fn raw_bearer(headers: &HeaderMap) -> ApiResult<&str> {
     let value = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(unauthorized)?;
-    let token = value
+    value
         .strip_prefix("Bearer ")
-        .filter(|s| s.len() >= 32)
-        .ok_or_else(unauthorized)?;
+        .filter(|s| !s.is_empty())
+        .ok_or_else(unauthorized)
+}
+fn bearer(headers: &HeaderMap) -> ApiResult<Vec<u8>> {
+    let token = raw_bearer(headers)?;
+    if token.len() < 32 {
+        return Err(unauthorized());
+    }
     Ok(hash(token.as_bytes()))
 }
-async fn owner(headers: &HeaderMap, state: &AppState) -> ApiResult<()> {
+fn owner(headers: &HeaderMap, state: &AppState) -> ApiResult<()> {
     let got = bearer(headers)?;
     if constant_time_eq(&got, &state.owner_hash) {
         Ok(())
@@ -345,10 +495,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
-async fn device(headers: &HeaderMap, state: &AppState) -> ApiResult<String> {
-    let token_hash = bearer(headers)?;
-    let client = state.pool.lock().await;
-    let row = client
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= MAX_NAME && name.chars().all(|c| !c.is_control())
+}
+fn parse_device_status_filter(status: Option<&str>) -> ApiResult<Option<bool>> {
+    match status {
+        None | Some("all") => Ok(None),
+        Some("active") => Ok(Some(false)),
+        Some("revoked") => Ok(Some(true)),
+        Some(_) => Err(bad()),
+    }
+}
+fn parse_pairing_ttl(ttl_seconds: Option<i64>) -> ApiResult<i64> {
+    let ttl = ttl_seconds.unwrap_or(DEFAULT_PAIRING_TTL_SECS);
+    if !(MIN_PAIRING_TTL_SECS..=MAX_PAIRING_TTL_SECS).contains(&ttl) {
+        return Err(bad());
+    }
+    Ok(ttl)
+}
+async fn active_device_tx(tx: &Transaction<'_>, token_hash: &[u8]) -> ApiResult<String> {
+    let row = tx
         .query_opt(
             "SELECT id,revoked FROM devices WHERE token_hash=$1",
             &[&token_hash],
@@ -361,15 +527,50 @@ async fn device(headers: &HeaderMap, state: &AppState) -> ApiResult<String> {
     }
     Ok(row.get(0))
 }
-fn valid_name(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= MAX_NAME && name.chars().all(|c| !c.is_control())
+async fn authorize_reader_tx(
+    tx: &Transaction<'_>,
+    token_hash: &[u8],
+    state: &AppState,
+) -> ApiResult<()> {
+    if constant_time_eq(token_hash, &state.owner_hash) {
+        return Ok(());
+    }
+    let _ = active_device_tx(tx, token_hash).await?;
+    Ok(())
 }
+
 async fn enroll(
     State(s): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<EnrollRequest>,
 ) -> ApiResult<Response> {
-    owner(&headers, &s).await?;
+    let secret = raw_bearer(&headers)?;
+    let is_owner = secret.len() >= 32 && constant_time_eq(&hash(secret.as_bytes()), &s.owner_hash);
+    let pairing_hash = if is_owner {
+        None
+    } else {
+        let normalized = normalize_pairing_code(secret).ok_or_else(unauthorized)?;
+        Some(hash(normalized.as_bytes()))
+    };
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
+    lock_account(&tx).await?;
+    let now = now_ms();
+    let pairing_id: Option<String> = if let Some(code_hash) = pairing_hash.as_deref() {
+        let row = tx
+            .query_opt(
+                "SELECT id FROM pairing_codes
+                 WHERE code_hash=$1 AND used_at IS NULL AND expires_at>$2
+                 FOR UPDATE",
+                &[&code_hash, &now],
+            )
+            .await
+            .map_err(|_| internal())?
+            .ok_or_else(unauthorized)?;
+        Some(row.get(0))
+    } else {
+        None
+    };
     if req.protocol_version != PROTOCOL_VERSION || !valid_name(&req.name) {
         return Err(bad());
     }
@@ -397,9 +598,6 @@ async fn enroll(
         random_hex(16)?
     };
     let token = random_hex(32)?;
-    let mut client = s.pool.lock().await;
-    let tx = client.transaction().await.map_err(|_| internal())?;
-    lock_account(&tx).await?;
     let row = tx
         .query_opt(
             "INSERT INTO devices(id,name,token_hash,enrollment_attempt)
@@ -425,6 +623,14 @@ async fn enroll(
         )
             .into_response());
     };
+    if let Some(code_id) = pairing_id {
+        tx.execute(
+            "UPDATE pairing_codes SET used_at=$2, used_device_id=$3 WHERE id=$1",
+            &[&code_id, &now, &id],
+        )
+        .await
+        .map_err(|_| internal())?;
+    }
     bump_cursor(&tx).await?;
     tx.commit().await.map_err(|_| internal())?;
     Ok(Json(Enrollment {
@@ -445,7 +651,7 @@ async fn push(
     headers: HeaderMap,
     Json(req): Json<PushRequest>,
 ) -> ApiResult<Json<PushResponse>> {
-    let did = device(&headers, &s).await?;
+    let token_hash = bearer(&headers)?;
     if req.protocol_version != PROTOCOL_VERSION
         || req.changes.len() > tokenwhor_sync::protocol::MAX_BATCH_SIZE
     {
@@ -463,11 +669,10 @@ async fn push(
             return Err(bad());
         }
     }
-    let mut client = s.pool.lock().await;
-    let tx = client.transaction().await.map_err(|_| internal())?;
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
     lock_account(&tx).await?;
-    // Recheck revocation after acquiring the serializing lock.
-    active_device_tx(&tx, &did, &headers).await?;
+    let did = active_device_tx(&tx, &token_hash).await?;
     let mut acks = Vec::with_capacity(req.changes.len());
     for change in req.changes {
         let payload = change.snapshot.as_ref().map(PgJson);
@@ -528,22 +733,6 @@ async fn bump_cursor(tx: &Transaction<'_>) -> ApiResult<i64> {
     .map(|r| r.get(0))
     .map_err(|_| internal())
 }
-async fn active_device_tx(tx: &Transaction<'_>, did: &str, headers: &HeaderMap) -> ApiResult<()> {
-    let token_hash = bearer(headers)?;
-    let ok = tx
-        .query_opt(
-            "SELECT NOT revoked FROM devices WHERE id=$1 AND token_hash=$2",
-            &[&did, &token_hash],
-        )
-        .await
-        .map_err(|_| internal())?
-        .map(|r| r.get::<_, bool>(0));
-    if ok == Some(true) {
-        Ok(())
-    } else {
-        Err(unauthorized())
-    }
-}
 
 #[derive(Deserialize)]
 struct PullQuery {
@@ -555,7 +744,7 @@ async fn pull(
     headers: HeaderMap,
     Query(q): Query<PullQuery>,
 ) -> ApiResult<Json<PullResponse>> {
-    let did = device(&headers, &s).await?;
+    let token_hash = bearer(&headers)?;
     if q.cursor < 0 {
         return Err(bad());
     }
@@ -563,10 +752,10 @@ async fn pull(
     if !(1..=PULL_LIMIT).contains(&limit) {
         return Err(bad());
     }
-    let mut client = s.pool.lock().await;
-    let tx = client.transaction().await.map_err(|_| internal())?;
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
     lock_account(&tx).await?;
-    active_device_tx(&tx, &did, &headers).await?;
+    let _did = active_device_tx(&tx, &token_hash).await?;
     let rows = tx.query("SELECT cursor,device_id,key,revision,snapshot FROM change_log WHERE cursor>$1 ORDER BY cursor LIMIT $2",&[&q.cursor,&(limit+1)]).await.map_err(|_|internal())?.into_iter().map(|r|(r.get::<_,i64>(0),r.get::<_,String>(1),r.get::<_,String>(2),r.get::<_,i64>(3),r.get::<_,Option<Value>>(4))).collect::<Vec<_>>();
     let has_more = rows.len() > limit as usize;
     let rows = rows.into_iter().take(limit as usize).collect::<Vec<_>>();
@@ -637,19 +826,33 @@ async fn pull(
         changes,
     }))
 }
+
+#[derive(Deserialize)]
+struct DevicesQuery {
+    status: Option<String>,
+}
+
 async fn devices(
     State(s): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<DevicesQuery>,
 ) -> ApiResult<Json<DevicesResponse>> {
-    let did = device(&headers, &s).await?;
-    let mut client = s.pool.lock().await;
-    let tx = client.transaction().await.map_err(|_| internal())?;
+    let token_hash = bearer(&headers)?;
+    let revoked_filter = parse_device_status_filter(q.status.as_deref())?;
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
     lock_account(&tx).await?;
-    active_device_tx(&tx, &did, &headers).await?;
+    authorize_reader_tx(&tx, &token_hash, &s).await?;
     let rows = tx
         .query(
-            "SELECT id,name,last_sync_at,revoked FROM devices ORDER BY id",
-            &[],
+            "SELECT d.id, d.name, d.last_sync_at, d.revoked,
+                    COUNT(s.key) FILTER (WHERE s.snapshot IS NOT NULL) AS session_count
+             FROM devices d
+             LEFT JOIN session_state s ON s.device_id = d.id
+             WHERE ($1::boolean IS NULL OR d.revoked = $1)
+             GROUP BY d.id, d.name, d.last_sync_at, d.revoked
+             ORDER BY d.id",
+            &[&revoked_filter],
         )
         .await
         .map_err(|_| internal())?;
@@ -657,29 +860,220 @@ async fn devices(
         protocol_version: PROTOCOL_VERSION,
         devices: rows
             .into_iter()
-            .map(|r| DeviceInfo {
+            .map(|r| DeviceSummary {
                 id: r.get(0),
                 name: r.get(1),
                 last_sync_at: r.get(2),
                 revoked: r.get(3),
+                session_count: Some(r.get(4)),
             })
             .collect(),
     });
     tx.commit().await.map_err(|_| internal())?;
     Ok(response)
 }
+
+async fn device_detail(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<DeviceDetailResponse>> {
+    let token_hash = bearer(&headers)?;
+    if id.is_empty() || id.len() > 64 {
+        return Err(bad());
+    }
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
+    lock_account(&tx).await?;
+    authorize_reader_tx(&tx, &token_hash, &s).await?;
+    let row = tx
+        .query_opt(
+            "SELECT d.id, d.name, d.last_sync_at, d.revoked,
+                    COUNT(s.key) FILTER (WHERE s.snapshot IS NOT NULL) AS session_count
+             FROM devices d
+             LEFT JOIN session_state s ON s.device_id = d.id
+             WHERE d.id = $1
+             GROUP BY d.id, d.name, d.last_sync_at, d.revoked",
+            &[&id],
+        )
+        .await
+        .map_err(|_| internal())?
+        .ok_or_else(not_found)?;
+    tx.commit().await.map_err(|_| internal())?;
+    Ok(Json(DeviceDetailResponse {
+        protocol_version: PROTOCOL_VERSION,
+        device: DeviceSummary {
+            id: row.get(0),
+            name: row.get(1),
+            last_sync_at: row.get(2),
+            revoked: row.get(3),
+            session_count: Some(row.get(4)),
+        },
+    }))
+}
+
+async fn account_status(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<AccountStatusResponse>> {
+    let token_hash = bearer(&headers)?;
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
+    let cursor = lock_account(&tx).await?;
+    authorize_reader_tx(&tx, &token_hash, &s).await?;
+    let dev_row = tx
+        .query_one(
+            "SELECT COUNT(*) FILTER (WHERE NOT revoked),
+                    COUNT(*) FILTER (WHERE revoked),
+                    MAX(last_sync_at)
+             FROM devices",
+            &[],
+        )
+        .await
+        .map_err(|_| internal())?;
+    let total_sessions: i64 = tx
+        .query_one(
+            "SELECT COUNT(*) FROM session_state WHERE snapshot IS NOT NULL",
+            &[],
+        )
+        .await
+        .map_err(|_| internal())?
+        .get(0);
+    tx.commit().await.map_err(|_| internal())?;
+    Ok(Json(AccountStatusResponse {
+        protocol_version: PROTOCOL_VERSION,
+        active_devices: dev_row.get(0),
+        revoked_devices: dev_row.get(1),
+        total_sessions,
+        last_sync_at: dev_row.get(2),
+        cursor,
+    }))
+}
+
+async fn create_pairing_code(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<PairingCodeCreated>> {
+    owner(&headers, &s)?;
+    let req: CreatePairingCodeRequest = if body.is_empty() {
+        CreatePairingCodeRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| bad())?
+    };
+    let ttl_seconds = parse_pairing_ttl(req.ttl_seconds)?;
+    let id = random_hex(8)?;
+    let code = random_pairing_code()?;
+    let normalized = normalize_pairing_code(&code).ok_or_else(internal)?;
+    let code_hash = hash(normalized.as_bytes());
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
+    lock_account(&tx).await?;
+    let now = now_ms();
+    let expires_at = now.saturating_add(ttl_seconds.saturating_mul(1000));
+    tx.execute("DELETE FROM pairing_codes WHERE expires_at <= $1", &[&now])
+        .await
+        .map_err(|_| internal())?;
+    let active_count: i64 = tx
+        .query_one(
+            "SELECT COUNT(*) FROM pairing_codes WHERE used_at IS NULL AND expires_at > $1",
+            &[&now],
+        )
+        .await
+        .map_err(|_| internal())?
+        .get(0);
+    if active_count >= MAX_ACTIVE_PAIRING_CODES {
+        return Err(too_many_requests());
+    }
+    tx.execute(
+        "INSERT INTO pairing_codes(id,code_hash,created_at,expires_at) VALUES($1,$2,$3,$4)",
+        &[&id, &code_hash, &now, &expires_at],
+    )
+    .await
+    .map_err(|_| internal())?;
+    tx.commit().await.map_err(|_| internal())?;
+    Ok(Json(PairingCodeCreated {
+        protocol_version: PROTOCOL_VERSION,
+        id,
+        code,
+        created_at: now,
+        expires_at,
+    }))
+}
+
+async fn list_pairing_codes(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<PairingCodesResponse>> {
+    owner(&headers, &s)?;
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
+    lock_account(&tx).await?;
+    let now = now_ms();
+    let rows = tx
+        .query(
+            "SELECT id, created_at, expires_at FROM pairing_codes
+             WHERE used_at IS NULL AND expires_at > $1
+             ORDER BY created_at DESC, id ASC",
+            &[&now],
+        )
+        .await
+        .map_err(|_| internal())?;
+    let codes = rows
+        .into_iter()
+        .map(|r| PairingCodeInfo {
+            id: r.get(0),
+            created_at: r.get(1),
+            expires_at: r.get(2),
+        })
+        .collect();
+    tx.commit().await.map_err(|_| internal())?;
+    Ok(Json(PairingCodesResponse {
+        protocol_version: PROTOCOL_VERSION,
+        codes,
+    }))
+}
+
+async fn revoke_pairing_code(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<RevokedPairingCodeResponse>> {
+    owner(&headers, &s)?;
+    if id.is_empty() || id.len() > 64 {
+        return Err(bad());
+    }
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
+    lock_account(&tx).await?;
+    let row = tx
+        .query_opt(
+            "DELETE FROM pairing_codes WHERE id=$1 AND used_at IS NULL RETURNING id",
+            &[&id],
+        )
+        .await
+        .map_err(|_| internal())?
+        .ok_or_else(not_found)?;
+    tx.commit().await.map_err(|_| internal())?;
+    Ok(Json(RevokedPairingCodeResponse {
+        protocol_version: PROTOCOL_VERSION,
+        id: row.get(0),
+        revoked: true,
+    }))
+}
+
 async fn rename_device(
     State(s): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<RenameRequest>,
 ) -> ApiResult<Json<DeviceInfo>> {
-    owner(&headers, &s).await?;
+    owner(&headers, &s)?;
     if !valid_name(&req.name) || id.len() > 64 {
         return Err(bad());
     }
-    let mut client = s.pool.lock().await;
-    let tx = client.transaction().await.map_err(|_| internal())?;
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
     lock_account(&tx).await?;
     let row = tx
         .query_opt(
@@ -703,9 +1097,9 @@ async fn revoke_device(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<DeviceInfo>> {
-    owner(&headers, &s).await?;
-    let mut client = s.pool.lock().await;
-    let tx = client.transaction().await.map_err(|_| internal())?;
+    owner(&headers, &s)?;
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
     lock_account(&tx).await?;
     let row = tx
         .query_opt(
@@ -748,8 +1142,9 @@ async fn public_data(s: &AppState, slug: &str) -> ApiResult<PublicStats> {
     {
         return Ok(data.clone());
     }
-    let client = s.pool.lock().await;
-    let rows = client
+    let mut lease = s.acquire_db().await?;
+    let tx = lease.transaction().await?;
+    let rows = tx
         .query(
             "SELECT device_id,snapshot FROM session_state WHERE snapshot IS NOT NULL",
             &[],
@@ -759,12 +1154,13 @@ async fn public_data(s: &AppState, slug: &str) -> ApiResult<PublicStats> {
         .into_iter()
         .map(|r| (r.get::<_, String>(0), r.get::<_, Option<Value>>(1)))
         .collect::<Vec<_>>();
-    let updated_at = client
+    let updated_at = tx
         .query_one("SELECT COALESCE(MAX(last_sync_at),0) FROM devices", &[])
         .await
         .map_err(|_| internal())?
         .get(0);
-    drop(client);
+    tx.commit().await.map_err(|_| internal())?;
+    drop(lease);
     let snapshots = rows
         .iter()
         .filter_map(|(_, v)| v.as_ref())
@@ -888,16 +1284,31 @@ pub async fn serve_from_env() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|_| "could not bind server listener".to_string())?;
-    let monitor = state.clone();
     axum::serve(listener, router(state))
-        .with_graceful_shutdown(async move {
-            if monitor.connected.load(Ordering::Acquire) {
-                monitor.disconnected.notified().await;
-            }
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|_| "HTTP server failed".to_string())?;
-    Err("PostgreSQL connection closed; restart service to reconnect".into())
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 #[cfg(test)]
@@ -961,6 +1372,41 @@ mod tests {
         let token = "a-long-test-token-that-is-not-a-secret";
         assert_eq!(hash(token.as_bytes()), hash(token.as_bytes()));
         assert_ne!(hash(token.as_bytes()), token.as_bytes());
+    }
+
+    #[test]
+    fn random_pairing_code_has_expected_format_and_normalizes() {
+        let code = random_pairing_code().unwrap();
+        assert_eq!(code.len(), 14);
+        assert_eq!(&code[4..5], "-");
+        assert_eq!(&code[9..10], "-");
+        let normalized = normalize_pairing_code(&code).expect("valid pairing code");
+        assert_eq!(normalized.len(), PAIRING_CODE_LEN);
+        assert_eq!(
+            normalize_pairing_code(&code.to_lowercase()).as_deref(),
+            Some(normalized.as_str())
+        );
+    }
+
+    #[test]
+    fn device_status_filter_and_pairing_ttl_validation() {
+        assert_eq!(parse_device_status_filter(None).unwrap(), None);
+        assert_eq!(parse_device_status_filter(Some("all")).unwrap(), None);
+        assert_eq!(
+            parse_device_status_filter(Some("active")).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            parse_device_status_filter(Some("revoked")).unwrap(),
+            Some(true)
+        );
+        assert!(parse_device_status_filter(Some("unknown")).is_err());
+
+        assert_eq!(parse_pairing_ttl(None).unwrap(), DEFAULT_PAIRING_TTL_SECS);
+        assert_eq!(parse_pairing_ttl(Some(60)).unwrap(), 60);
+        assert_eq!(parse_pairing_ttl(Some(900)).unwrap(), 900);
+        assert!(parse_pairing_ttl(Some(59)).is_err());
+        assert!(parse_pairing_ttl(Some(901)).is_err());
     }
 
     #[test]

@@ -539,3 +539,233 @@ fn headless_enrollment_backfills_history_and_saves_only_the_device_token() {
     assert_eq!(db.read_state("qwen").unwrap().sessions.len(), 1);
     assert!(db.pending_changes(1).unwrap().is_empty());
 }
+
+#[test]
+fn pairing_code_admin_status_and_filtered_device_commands_work() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let data = TempDir::new("cloud-admin-data");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let owner_token = "synthetic-owner-token-0123456789abcdef";
+
+    let server = std::thread::spawn(move || {
+        let responses = [
+            (
+                "POST /v1/pairing-codes ",
+                r#"{"protocolVersion":1,"id":"code1","code":"K7M9-P2QX-4R8V","createdAt":100,"expiresAt":400}"#,
+            ),
+            (
+                "GET /v1/pairing-codes ",
+                r#"{"protocolVersion":1,"codes":[{"id":"code1","createdAt":100,"expiresAt":400}]}"#,
+            ),
+            (
+                "DELETE /v1/pairing-codes/code1 ",
+                r#"{"protocolVersion":1,"id":"code1","revoked":true}"#,
+            ),
+            (
+                "GET /v1/status ",
+                r#"{"protocolVersion":1,"activeDevices":2,"revokedDevices":1,"totalSessions":15,"lastSyncAt":999,"cursor":42}"#,
+            ),
+            (
+                "GET /v1/devices?status=active ",
+                r#"{"protocolVersion":1,"devices":[{"id":"d1","name":"Mac","lastSyncAt":999,"revoked":false,"sessionCount":15}]}"#,
+            ),
+            (
+                "GET /v1/devices/d1 ",
+                r#"{"protocolVersion":1,"device":{"id":"d1","name":"Mac","lastSyncAt":999,"revoked":false,"sessionCount":15}}"#,
+            ),
+        ];
+        for (expected_line, body) in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with(expected_line), "unexpected: {line}");
+            let mut content_length = 0usize;
+            let mut authorized = false;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap();
+                }
+                if name.eq_ignore_ascii_case("authorization") {
+                    authorized = value.trim() == format!("Bearer {owner_token}");
+                }
+            }
+            assert!(authorized);
+            let mut req_body = vec![0u8; content_length];
+            reader.read_exact(&mut req_body).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let run = |args: &[&str]| {
+        bin()
+            .env("TOKENWHOR_DATA_DIR", &data.0)
+            .env("TOKENWHOR_OWNER_TOKEN", owner_token)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let created = run(&[
+        "cloud",
+        "pair-code",
+        "create",
+        "--url",
+        &url,
+        "--ttl",
+        "300",
+    ]);
+    let out = String::from_utf8_lossy(&created.stdout);
+    assert!(
+        created.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(out.contains("Pairing code: K7M9-P2QX-4R8V"), "{out}");
+    assert!(!out.contains(owner_token));
+
+    let listed = run(&["cloud", "pair-code", "list", "--url", &url]);
+    assert!(listed.status.success());
+    assert_eq!(String::from_utf8_lossy(&listed.stdout), "code1\t100\t400\n");
+
+    let revoked = run(&["cloud", "pair-code", "revoke", "code1", "--url", &url]);
+    assert!(revoked.status.success());
+    assert!(String::from_utf8_lossy(&revoked.stdout).contains("Revoked pairing code code1."));
+
+    let status = run(&["cloud", "status", "--remote", "--url", &url]);
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(status.status.success(), "{status_out}");
+    assert!(status_out.contains("Active devices: 2"), "{status_out}");
+    assert!(status_out.contains("Synced sessions: 15"), "{status_out}");
+
+    let devs = run(&["device", "list", "--status", "active", "--url", &url]);
+    assert!(devs.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&devs.stdout),
+        "d1\tMac\tactive\t15\n"
+    );
+
+    let detail = run(&["device", "show", "d1", "--url", &url]);
+    let detail_out = String::from_utf8_lossy(&detail.stdout);
+    assert!(detail.status.success(), "{detail_out}");
+    assert!(detail_out.contains("Sessions: 15"), "{detail_out}");
+
+    // Rejects pairing code passed on argv.
+    let bad = bin()
+        .env("TOKENWHOR_DATA_DIR", &data.0)
+        .args([
+            "cloud",
+            "enroll",
+            "--url",
+            &url,
+            "--pairing-code=K7M9-P2QX-4R8V",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("TOKENWHOR_PAIRING_CODE"));
+
+    server.join().unwrap();
+}
+
+#[test]
+fn enroll_accepts_pairing_code_via_env_without_leaking_it() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let home = TempDir::new("pair-enroll-home");
+    let data = TempDir::new("pair-enroll-data");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let pairing_code = "K7M9-P2QX-4R8V";
+    let device_token = "synthetic-paired-device-token-0123456789";
+    let device = serde_json::json!({
+        "id": "paired-device-id", "name": "paired-laptop", "lastSyncAt": null, "revoked": false
+    });
+
+    let server = std::thread::spawn(move || {
+        for (path, bearer) in [
+            ("POST /v1/enroll", pairing_code),
+            ("GET /v1/pull?", device_token),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with(path), "{line}");
+            let mut content_length = 0usize;
+            let mut authorized = false;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap();
+                }
+                if name.eq_ignore_ascii_case("authorization") {
+                    authorized = value.trim() == format!("Bearer {bearer}");
+                }
+            }
+            assert!(authorized, "unexpected bearer for {path}");
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let response = if path == "POST /v1/enroll" {
+                serde_json::json!({"protocolVersion": 1, "device": device, "token": device_token})
+            } else {
+                serde_json::json!({"protocolVersion": 1, "cursor": 1, "hasMore": false, "devices": [device], "changes": []})
+            };
+            let body = response.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let enrolled = isolated_cli(&home.0)
+        .env("TOKENWHOR_DATA_DIR", &data.0)
+        .env("TOKENWHOR_PAIRING_CODE", pairing_code)
+        .args(["cloud", "enroll", "--url", &url, "--name", "paired-laptop"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&enrolled.stdout);
+    let stderr = String::from_utf8_lossy(&enrolled.stderr);
+    assert!(enrolled.status.success(), "{stdout}{stderr}");
+    assert!(!stdout.contains(pairing_code) && !stderr.contains(pairing_code));
+    server.join().unwrap();
+
+    let cfg = tokenwhor_sync::client::load_config(&data.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cfg.device_id, "paired-device-id");
+    assert_eq!(cfg.token, device_token);
+}

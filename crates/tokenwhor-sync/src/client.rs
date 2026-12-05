@@ -413,7 +413,28 @@ impl HttpClient {
         Ok(response)
     }
     pub fn devices(&self) -> Result<DevicesResponse, String> {
-        self.request(Method::GET, "/v1/devices", None, None::<&PushRequest>)
+        self.devices_with_status(None)
+    }
+    pub fn devices_with_status(&self, status: Option<&str>) -> Result<DevicesResponse, String> {
+        let query = status.map(|s| [("status", s.to_string())]);
+        self.request(
+            Method::GET,
+            "/v1/devices",
+            query.as_ref().map(|q| q.as_slice()),
+            None::<&PushRequest>,
+        )
+    }
+    pub fn device(&self, id: &str) -> Result<DeviceDetailResponse, String> {
+        let id = percent_encode(id);
+        self.request(
+            Method::GET,
+            &format!("/v1/devices/{id}"),
+            None,
+            None::<&PushRequest>,
+        )
+    }
+    pub fn status(&self) -> Result<AccountStatusResponse, String> {
+        self.request(Method::GET, "/v1/status", None, None::<&PushRequest>)
     }
 }
 fn decode<T: for<'de> Deserialize<'de>>(r: Response) -> Result<T, String> {
@@ -522,7 +543,8 @@ fn send_enrollment(
     attempt: Option<i64>,
     timeout: Duration,
 ) -> Result<Response, String> {
-    if owner_token.is_empty() {
+    let secret = owner_token.trim();
+    if secret.is_empty() {
         return Err("owner token is required".into());
     }
     let u = validate_url(url)?;
@@ -535,7 +557,7 @@ fn send_enrollment(
             u.origin().ascii_serialization(),
             u.path().trim_end_matches('/')
         ))
-        .bearer_auth(owner_token)
+        .bearer_auth(secret)
         .json(&EnrollRequest {
             protocol_version: PROTOCOL_VERSION,
             name: name.into(),
@@ -549,6 +571,103 @@ fn send_enrollment(
         .map_err(|_| "enrollment request failed or timed out".to_string())
 }
 
+pub fn list_devices(
+    url: &str,
+    token: &str,
+    status: Option<&str>,
+    timeout: Duration,
+) -> Result<DevicesResponse, String> {
+    let query = status.map(|s| [("status", s.to_string())]);
+    bearer_request::<(), DevicesResponse>(
+        url,
+        token,
+        Method::GET,
+        "/v1/devices",
+        query.as_ref().map(|q| q.as_slice()),
+        None,
+        timeout,
+    )
+}
+pub fn get_device(
+    url: &str,
+    token: &str,
+    id: &str,
+    timeout: Duration,
+) -> Result<DeviceDetailResponse, String> {
+    let id = percent_encode(id);
+    bearer_request::<(), DeviceDetailResponse>(
+        url,
+        token,
+        Method::GET,
+        &format!("/v1/devices/{id}"),
+        None,
+        None,
+        timeout,
+    )
+}
+pub fn account_status(
+    url: &str,
+    token: &str,
+    timeout: Duration,
+) -> Result<AccountStatusResponse, String> {
+    bearer_request::<(), AccountStatusResponse>(
+        url,
+        token,
+        Method::GET,
+        "/v1/status",
+        None,
+        None,
+        timeout,
+    )
+}
+pub fn create_pairing_code(
+    url: &str,
+    owner_token: &str,
+    ttl_seconds: Option<i64>,
+    timeout: Duration,
+) -> Result<PairingCodeCreated, String> {
+    bearer_request(
+        url,
+        owner_token,
+        Method::POST,
+        "/v1/pairing-codes",
+        None,
+        Some(&CreatePairingCodeRequest { ttl_seconds }),
+        timeout,
+    )
+}
+pub fn list_pairing_codes(
+    url: &str,
+    owner_token: &str,
+    timeout: Duration,
+) -> Result<PairingCodesResponse, String> {
+    bearer_request::<(), PairingCodesResponse>(
+        url,
+        owner_token,
+        Method::GET,
+        "/v1/pairing-codes",
+        None,
+        None,
+        timeout,
+    )
+}
+pub fn revoke_pairing_code(
+    url: &str,
+    owner_token: &str,
+    id: &str,
+    timeout: Duration,
+) -> Result<RevokedPairingCodeResponse, String> {
+    let id = percent_encode(id);
+    bearer_request::<(), RevokedPairingCodeResponse>(
+        url,
+        owner_token,
+        Method::DELETE,
+        &format!("/v1/pairing-codes/{id}"),
+        None,
+        None,
+        timeout,
+    )
+}
 pub fn rename_device(
     url: &str,
     owner_token: &str,
@@ -556,11 +675,13 @@ pub fn rename_device(
     name: &str,
     timeout: Duration,
 ) -> Result<DeviceInfo, String> {
-    owner_device_request(
+    let id = percent_encode(id);
+    bearer_request(
         url,
         owner_token,
-        id,
         Method::PATCH,
+        &format!("/v1/devices/{id}"),
+        None,
         Some(&RenameRequest { name: name.into() }),
         timeout,
     )
@@ -571,44 +692,46 @@ pub fn revoke_device(
     id: &str,
     timeout: Duration,
 ) -> Result<DeviceInfo, String> {
-    owner_device_request::<RenameRequest, DeviceInfo>(
+    let id = percent_encode(id);
+    bearer_request::<(), DeviceInfo>(
         url,
         owner_token,
-        id,
         Method::DELETE,
+        &format!("/v1/devices/{id}"),
+        None,
         None,
         timeout,
     )
 }
-fn owner_device_request<B: Serialize, T: for<'de> Deserialize<'de>>(
+fn bearer_request<B: Serialize, T: for<'de> Deserialize<'de>>(
     url: &str,
     token: &str,
-    id: &str,
     method: Method,
+    path: &str,
+    query: Option<&[(&str, String)]>,
     body: Option<&B>,
     timeout: Duration,
 ) -> Result<T, String> {
-    let u = validate_url(url)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("authorization token is required".into());
+    }
+    let mut u = validate_url(url)?;
+    let prefix = u.path().trim_end_matches('/');
+    u.set_path(&format!("{prefix}{path}"));
     let client = client_builder(&u, timeout)
         .build()
         .map_err(|_| "failed to initialize HTTP client".to_string())?;
-    let id = percent_encode(id);
-    let mut req = client
-        .request(
-            method,
-            format!(
-                "{}{}/v1/devices/{id}",
-                u.origin().ascii_serialization(),
-                u.path().trim_end_matches('/')
-            ),
-        )
-        .bearer_auth(token);
+    let mut req = client.request(method, u).bearer_auth(token);
+    if let Some(q) = query {
+        req = req.query(q);
+    }
     if let Some(b) = body {
-        req = req.json(b)
+        req = req.json(b);
     }
     decode(
         req.send()
-            .map_err(|_| "owner request failed or timed out".to_string())?,
+            .map_err(|_| "cloud request failed or timed out".to_string())?,
     )
 }
 fn percent_encode(s: &str) -> String {
@@ -805,6 +928,89 @@ mod tests {
         };
         let client = HttpClient::new(&config, Duration::from_millis(20)).unwrap();
         assert!(client.devices().is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pairing_codes_status_and_filtered_devices_hit_expected_routes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let cases = [
+                (
+                    "POST /v1/pairing-codes ",
+                    r#"{"protocolVersion":1,"id":"pc1","code":"K7M9-P2QX-4R8V","createdAt":100,"expiresAt":400}"#,
+                ),
+                (
+                    "GET /v1/pairing-codes ",
+                    r#"{"protocolVersion":1,"codes":[{"id":"pc1","createdAt":100,"expiresAt":400}]}"#,
+                ),
+                (
+                    "DELETE /v1/pairing-codes/pc1 ",
+                    r#"{"protocolVersion":1,"id":"pc1","revoked":true}"#,
+                ),
+                (
+                    "GET /v1/devices?status=active ",
+                    r#"{"protocolVersion":1,"devices":[{"id":"d1","name":"Laptop","lastSyncAt":200,"revoked":false,"sessionCount":5}]}"#,
+                ),
+                (
+                    "GET /v1/status ",
+                    r#"{"protocolVersion":1,"activeDevices":1,"revokedDevices":0,"totalSessions":5,"lastSyncAt":200,"cursor":9}"#,
+                ),
+            ];
+            for (expected_line, body) in cases {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&req[..end]).to_ascii_lowercase();
+                        let len = headers
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if req.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&req);
+                assert!(
+                    text.starts_with(expected_line),
+                    "unexpected request: {text}"
+                );
+                assert!(
+                    text.to_ascii_lowercase()
+                        .contains("authorization: bearer owner-secret")
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let url = format!("http://{addr}");
+        let created =
+            create_pairing_code(&url, "owner-secret", Some(300), Duration::from_secs(2)).unwrap();
+        assert_eq!(created.code, "K7M9-P2QX-4R8V");
+        let listed = list_pairing_codes(&url, "owner-secret", Duration::from_secs(2)).unwrap();
+        assert_eq!(listed.codes.len(), 1);
+        let revoked =
+            revoke_pairing_code(&url, "owner-secret", "pc1", Duration::from_secs(2)).unwrap();
+        assert!(revoked.revoked);
+        let devs =
+            list_devices(&url, "owner-secret", Some("active"), Duration::from_secs(2)).unwrap();
+        assert_eq!(devs.devices[0].session_count, Some(5));
+        let st = account_status(&url, "owner-secret", Duration::from_secs(2)).unwrap();
+        assert_eq!(st.active_devices, 1);
+        assert_eq!(st.total_sessions, 5);
         server.join().unwrap();
     }
 }

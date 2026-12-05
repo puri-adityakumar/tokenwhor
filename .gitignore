@@ -1,7 +1,5 @@
-# Reference material — local only, never part of the Rust project
+# Local scratch and editor state
 /reference/
-
-# ZCode workflow state — local only
 /.zcode/
 
 # Rust
@@ -14,6 +12,7 @@
 # Env
 .env
 .env.*
+!.env.example
 
 # Local usage, shareable reports and device credentials
 *.sqlite

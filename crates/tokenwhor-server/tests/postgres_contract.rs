@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use tokenwhor_core::types::{CostSource, HarnessId, TokenBreakdown};
 use tokenwhor_server::{AppState, router};
 use tokenwhor_sync::protocol::{
-    ENROLLMENT_ATTEMPT_HEADER, ENROLLMENT_FLOOR_HEADER, Enrollment, PullResponse, UsageSnapshot,
+    AccountStatusResponse, DeviceDetailResponse, DevicesResponse, ENROLLMENT_ATTEMPT_HEADER,
+    ENROLLMENT_FLOOR_HEADER, Enrollment, PairingCodeCreated, PairingCodesResponse, PullResponse,
+    RevokedPairingCodeResponse, UsageSnapshot,
 };
 use tower::ServiceExt;
 
@@ -196,7 +198,125 @@ async fn postgres_v1_auth_revision_pull_and_revoke_contract() {
                 && change.change.key == format!("integration-{}", enrollment.device.id))
     );
 
+    let (status, _) = call(&app, "GET", "/health", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, "GET", "/health?db=true", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, bytes) = call(&app, "GET", "/v1/status", Some(&enrollment.token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let account_status: AccountStatusResponse = decode(&bytes);
+    assert!(account_status.active_devices >= 1);
+    assert!(account_status.total_sessions >= 1);
+    assert!(account_status.cursor > tip);
+
+    let (status, bytes) = call(&app, "GET", "/v1/devices?status=active", Some(owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let active_list: DevicesResponse = decode(&bytes);
+    let summary = active_list
+        .devices
+        .iter()
+        .find(|d| d.id == enrollment.device.id)
+        .expect("enrolled device listed as active");
+    assert!(!summary.revoked);
+    assert_eq!(summary.session_count, Some(1));
+
+    let (status, _) = call(&app, "GET", "/v1/devices?status=bogus", Some(owner), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     let path = format!("/v1/devices/{}", enrollment.device.id);
+    let (status, bytes) = call(&app, "GET", &path, Some(&enrollment.token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: DeviceDetailResponse = decode(&bytes);
+    assert_eq!(detail.device.id, enrollment.device.id);
+    assert_eq!(detail.device.session_count, Some(1));
+
+    let (status, _) = call(
+        &app,
+        "GET",
+        "/v1/devices/nonexistent-device-id",
+        Some(owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // One-time pairing codes: owner-only management, case/hyphen-insensitive redeem, no reuse.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/pairing-codes",
+        Some(&enrollment.token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, bytes) = call(
+        &app,
+        "POST",
+        "/v1/pairing-codes",
+        Some(owner),
+        Some(json!({"ttlSeconds": 300})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let created: PairingCodeCreated = decode(&bytes);
+    assert!(created.expires_at > created.created_at);
+
+    let (status, bytes) = call(&app, "GET", "/v1/pairing-codes", Some(owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: PairingCodesResponse = decode(&bytes);
+    assert!(listed.codes.iter().any(|c| c.id == created.id));
+
+    let loose_code = created.code.to_lowercase().replace('-', "");
+    let (status, bytes) = call(
+        &app,
+        "POST",
+        "/v1/enroll",
+        Some(&loose_code),
+        Some(json!({"protocolVersion":1,"name":"paired test device"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let paired: Enrollment = decode(&bytes);
+    assert_eq!(paired.device.name, "paired test device");
+
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/enroll",
+        Some(&created.code),
+        Some(json!({"protocolVersion":1,"name":"reused code device"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "pairing code is one-time");
+
+    let (status, bytes) = call(&app, "GET", "/v1/pairing-codes", Some(owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed_after: PairingCodesResponse = decode(&bytes);
+    assert!(!listed_after.codes.iter().any(|c| c.id == created.id));
+
+    let (status, bytes) = call(&app, "POST", "/v1/pairing-codes", Some(owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let to_revoke: PairingCodeCreated = decode(&bytes);
+    let revoke_path = format!("/v1/pairing-codes/{}", to_revoke.id);
+    let (status, bytes) = call(&app, "DELETE", &revoke_path, Some(owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let revoked_code: RevokedPairingCodeResponse = decode(&bytes);
+    assert!(revoked_code.revoked);
+    let (status, _) = call(&app, "DELETE", &revoke_path, Some(owner), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/enroll",
+        Some(&to_revoke.code),
+        Some(json!({"protocolVersion":1,"name":"revoked code device"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
     let (status, _) = call(
         &app,
         "PATCH",
@@ -210,4 +330,28 @@ async fn postgres_v1_auth_revision_pull_and_revoke_contract() {
     assert_eq!(status, StatusCode::OK);
     let (status, _) = call(&app, "GET", "/v1/devices", Some(&enrollment.token), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, bytes) = call(&app, "GET", "/v1/devices?status=revoked", Some(owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let revoked_list: DevicesResponse = decode(&bytes);
+    assert!(
+        revoked_list
+            .devices
+            .iter()
+            .any(|d| d.id == enrollment.device.id && d.revoked)
+    );
+    let (status, bytes) = call(&app, "GET", "/v1/devices?status=active", Some(owner), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let active_after: DevicesResponse = decode(&bytes);
+    assert!(
+        !active_after
+            .devices
+            .iter()
+            .any(|d| d.id == enrollment.device.id)
+    );
+
+    // Clean up the paired test device as revoked too.
+    let paired_path = format!("/v1/devices/{}", paired.device.id);
+    let (status, _) = call(&app, "DELETE", &paired_path, Some(owner), None).await;
+    assert_eq!(status, StatusCode::OK);
 }
