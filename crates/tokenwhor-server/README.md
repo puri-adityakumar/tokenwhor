@@ -8,6 +8,31 @@ Set `DATABASE_URL`, `OWNER_TOKEN` (at least 32 random characters), and optionall
 
 `GET /health` is unauthenticated. The v1 routes are `POST /v1/enroll`, `POST /v1/push`, `GET /v1/pull?cursor=N&limit=200`, `GET /v1/devices`, `PATCH /v1/devices/{id}`, and `DELETE /v1/devices/{id}`. The protocol version is fixed at 1. A push batch is atomic; stale revisions are acknowledged without replacement, equal identical revisions are acknowledged, and equal revisions with different payloads return 409. Newer revisions replace older snapshots, including when usage totals decrease. Account writes are serialized before cursor allocation so pull pages cannot skip committed rows. Tombstones retain history and are delivered as changes.
 
+## Using the same database as the legacy app
+
+The older app stores history in `public.sessions` and has its own
+`public.devices` table. To use the same database, give the Rust service a
+separate schema and login. In a psql session connected as the owner of that
+database, run this one-time setup:
+
+```sql
+BEGIN;
+CREATE ROLE tokenwhor_sync_service LOGIN;
+CREATE SCHEMA tokenwhor_sync;
+GRANT USAGE, CREATE ON SCHEMA tokenwhor_sync TO tokenwhor_sync_service;
+SELECT format('ALTER ROLE tokenwhor_sync_service IN DATABASE %I SET search_path TO tokenwhor_sync', current_database()) \gexec
+COMMIT;
+\password tokenwhor_sync_service
+```
+
+Use a direct Neon connection for the service. Set `DATABASE_URL` to that
+database's connection string for `tokenwhor_sync_service`. Before starting the
+server, verify that `SELECT current_user, current_schema()` on a fresh service
+connection returns `tokenwhor_sync_service` and `tokenwhor_sync`. Startup then
+creates its tables under that schema. Each client pairs with the service URL.
+To bring a device's old sessions into sync, import its legacy backup on the
+corresponding device before enrollment.
+
 ## Public sharing
 
 Public routes are disabled unless `PUBLIC_SHARING=true` and a valid `PUBLIC_SLUG` are both configured. Then `GET /api/public/{slug}/stats` and `/card.svg` expose only aggregate session counts, the number of devices with retained snapshots, per-harness counts, token buckets, known-cost floor, and update time/caveats. They do not expose IDs, names, projects, prompts, raw session records, or account details. The response explicitly says that only synced session snapshots are represented; sources that cannot provide snapshots are omitted, so totals may be incomplete. Cost totals include known reported and estimated values; unknown costs are excluded, the amount is rounded down and capped at $1 trillion, and the response labels it a floor. No daily totals are exposed; session day basis comes from source snapshots. The SVG escapes interpolated text and has short shared-cache headers. Public aggregate counts treat each device's session as separate; no cross-device deduplication is performed.
@@ -56,10 +81,23 @@ public updates. Tombstones remove a snapshot from active totals, not from the
 change log; source-log disappearance alone does not remove retained history.
 
 Owner-authorized re-enrollment supplies the stable local installation ID and
-rotates that device's credential rather than creating a duplicate. Do not clone
-that local identity onto two active machines. A deleted/restored local database
-and cloud purge/retention need a deliberate recovery policy; no account signup,
-token recovery UI or automatic device-key recovery is provided.
+rotates that device's credential. Clients can send a positive signed 64-bit
+attempt number in `X-Tokenwhor-Enrollment-Attempt` with the installation ID.
+PostgreSQL records the highest accepted number atomically with credential
+rotation. Older and duplicate attempts return HTTP 409 and
+`X-Tokenwhor-Enrollment-Floor` with the last accepted number. An updated client
+persists numbers in SQLite and retries one such conflict above the server's
+floor, including after a restore that kept the installation ID.
+
+Deploy the updated server before updated clients and retire any old server
+instances before sending ordered requests. Startup applies server schema
+migration 2 automatically. Old server binaries reject that schema version, and
+instances that were already running ignore the request header. Preserve both
+enrollment headers through any proxy. The v1 JSON format stays the same. Older
+clients can still enroll without the header, but their requests rotate by arrival
+order and leave the stored attempt number in place. Avoid mixing client versions
+for the same installation while enrollment requests are outstanding. Keep each
+local installation identity on one active machine.
 
 Postgres tests are explicitly ignored in the default suite. With a disposable
 database and the test-only URL configured, run:

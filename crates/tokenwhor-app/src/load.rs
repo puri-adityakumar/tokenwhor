@@ -11,8 +11,8 @@ use tokenwhor_core::types::{HarnessId, HarnessResult};
 use tokenwhor_harnesses::identity_mappings::{apply_account_mappings, read_account_mappings};
 use tokenwhor_harnesses::providers::registry::providers;
 use tokenwhor_harnesses::scan::{DEFAULT_SCAN_TIMEOUT, scan_harnesses};
-use tokenwhor_store::{HistoryDb, data_dir, history_db_path, successful_scan_at};
-use tokenwhor_sync::{client, projection, protocol::DeviceInfo};
+use tokenwhor_store::{HistoryDb, StoreError, data_dir, history_db_path, successful_scan_at};
+use tokenwhor_sync::{projection, protocol::DeviceInfo};
 
 /// Cloud freshness and device roster shown by JSON/TUI surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,30 +268,45 @@ pub fn load_with_history(
     }
     let local = &mut loaded.harnesses;
     let hosted = &mut loaded.hosted;
-    let config = match client::load_config(&data_dir()) {
-        Ok(config) => config,
-        Err(error) => {
+    let cloud = match db.configured_cloud(&data_dir()) {
+        Ok(cloud) => cloud,
+        Err(StoreError::CloudConfig(error)) => {
             hosted.cloud_state = "error";
             hosted.error = Some(error);
             None
         }
+        Err(error) => return Err(error.to_string()),
     };
-    if let Some(config) = config {
-        db.bind_cloud(&config.url, &config.device_id)
-            .map_err(|e| e.to_string())?;
+    if let Some(cloud) = cloud {
+        let config = cloud.config();
         hosted.local_device_id = Some(config.device_id.clone());
         hosted.state = HostedState::On;
         if offline_requested(offline) {
             hosted.cloud_state = "offline";
-        } else if let Err(error) = crate::sync::sync_cloud(&db, &config) {
+        } else if let Err(error) = crate::sync::sync_cloud(&cloud) {
             hosted.cloud_state = "offline-cache";
             hosted.error = Some(error);
         } else {
             hosted.cloud_state = "synced";
         }
-        hosted.devices = db.cached_devices().map_err(|e| e.to_string())?;
-        let remote = db.remote_sessions().map_err(|e| e.to_string())?;
-        hosted.last_sync_at = db.last_cloud_sync().map_err(|e| e.to_string())?;
+        let cache = match cloud.cache() {
+            Ok(cache) => cache,
+            Err(StoreError::CloudBindingChanged) if hosted.includes_local() => {
+                let selector = std::mem::take(&mut hosted.selected_device);
+                *hosted = HostedInfo {
+                    selected_device: selector,
+                    cloud_state: "error",
+                    error: Some(StoreError::CloudBindingChanged.to_string()),
+                    ..HostedInfo::off()
+                };
+                return Ok(loaded);
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        hosted.devices = cache.devices;
+        let remote = cache.remote_sessions;
+        hosted.last_sync_at = cache.last_sync_at;
+        hosted.pending_changes = Some(cache.pending_changes);
         let mut counts = BTreeMap::<String, usize>::new();
         for (origin, _) in &remote {
             *counts.entry(origin.clone()).or_default() += 1;
@@ -306,12 +321,14 @@ pub fn load_with_history(
             Some(&config.device_id),
             device_selector,
         )?;
-    } else if device_selector != "all" && device_selector != "this" {
-        return Err("--device ID requires an enrolled cloud device".into());
+    } else {
+        if device_selector != "all" && device_selector != "this" {
+            return Err("--device ID requires an enrolled cloud device".into());
+        }
+        hosted.pending_changes = Some(db.pending_change_count().map_err(|e| e.to_string())?);
     }
     if let Some(selected) = only {
         local.retain(|h| selected.contains(&h.id));
     }
-    hosted.pending_changes = Some(db.pending_change_count().map_err(|e| e.to_string())?);
     Ok(loaded)
 }

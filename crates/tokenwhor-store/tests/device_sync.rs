@@ -147,6 +147,64 @@ fn server_binding_change_clears_other_server_cache_and_backfills() {
 }
 
 #[test]
+fn failed_rebind_preserves_roster_cursor_and_outbox() {
+    let dir = TempDir::new("failed-rebind");
+    let path = dir.path().join("history.sqlite");
+    let db = HistoryDb::open(&path).unwrap();
+    db.bind_cloud("https://one.example", "self").unwrap();
+    db.apply_pull(&response(4, vec![])).unwrap();
+    let roster = db.cached_devices().unwrap();
+    db.merge(r(vec![s(100)], "codex"), true).unwrap();
+    let queued = db.pending_changes(10).unwrap();
+    db.acknowledge(&[ChangeAck {
+        key: queued[0].key.clone(),
+        revision: queued[0].revision,
+    }])
+    .unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "create trigger fail_binding before insert on sync_meta
+             when new.key = 'cloud_binding' begin select raise(abort, 'test failure'); end;",
+        )
+        .unwrap();
+
+    assert!(db.bind_cloud("https://two.example", "self").is_err());
+    db.bind_cloud("https://one.example", "self").unwrap();
+    assert_eq!(db.pull_cursor().unwrap(), 4);
+    assert_eq!(db.cached_devices().unwrap(), roster);
+    assert!(db.pending_changes(10).unwrap().is_empty());
+}
+
+#[test]
+fn malformed_usage_and_unordered_changes_leave_cache_cursor_untouched() {
+    let db = HistoryDb::open_in_memory().unwrap();
+    let mut snapshot = tokenwhor_sync::snapshot::from_session(&s(10));
+    let key = snapshot.key.clone();
+    snapshot.tokens.input = -1;
+    assert!(
+        db.apply_pull(&response(
+            1,
+            vec![remote("device-b", 1, Some(snapshot), &key, 1)]
+        ))
+        .is_err()
+    );
+    assert!(
+        db.apply_pull(&response(
+            2,
+            vec![
+                remote("device-b", 2, None, "first", 1),
+                remote("device-b", 1, None, "second", 1),
+            ]
+        ))
+        .is_err()
+    );
+    assert_eq!(db.pull_cursor().unwrap(), 0);
+    assert!(db.cached_devices().unwrap().is_empty());
+    assert!(db.remote_sessions().unwrap().is_empty());
+}
+
+#[test]
 fn outbox_count_is_exact_and_a_pull_with_pending_uploads_leaves_last_sync_unchanged() {
     let db = HistoryDb::open_in_memory().unwrap();
     assert!(db.finish_cloud_sync().unwrap());
@@ -249,4 +307,26 @@ fn device_scoped_history_is_additive_and_pull_rolls_back_malformed_pages() {
     assert_eq!(db.device_id().unwrap(), identity);
     assert_eq!(db.pending_changes(10).unwrap().len(), 1);
     assert_eq!(db.read_state("codex").unwrap().sessions.len(), 1);
+}
+
+#[test]
+fn v1_pull_cursor_tracks_change_pages_and_preserves_newer_rosters_on_retry() {
+    let db = HistoryDb::open_in_memory().unwrap();
+    let make_change = || remote("device-b", 1, None, " ", 1);
+    assert!(db.apply_pull(&response(4, vec![make_change()])).is_err());
+    let mut empty_more = response(4, vec![]);
+    empty_more.has_more = true;
+    assert!(db.apply_pull(&empty_more).is_err());
+    assert_eq!(db.pull_cursor().unwrap(), 0);
+
+    // Older v1 servers permitted a single space as an opaque key.
+    let first = response(1, vec![make_change()]);
+    db.apply_pull(&first).unwrap();
+    let mut newer = response(1, vec![]);
+    newer.devices[0].name = "Renamed".into();
+    db.apply_pull(&newer).unwrap();
+    db.apply_pull(&first).unwrap();
+    assert_eq!(db.cached_devices().unwrap()[0].name, "Renamed");
+    db.apply_pull(&response(4, vec![])).unwrap();
+    assert_eq!(db.pull_cursor().unwrap(), 4);
 }

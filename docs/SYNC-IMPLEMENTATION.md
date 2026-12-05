@@ -28,7 +28,15 @@ Unknown protocol versions rejected. Bounded body/batch/field sizes. Newer revisi
 
 Enrollment now sends the stable local installation ID. Owner-authorized
 re-enrollment rotates that installation's token, preserving device identity and
-history. Switching server bindings clears downloaded cache/cursor and queues
+history. The client commits a monotonically increasing attempt number in SQLite
+before each request and sends it in the optional `X-Tokenwhor-Enrollment-Attempt`
+header. The server rejects numbers at or below the last accepted attempt for
+that installation with HTTP 409 and `X-Tokenwhor-Enrollment-Floor`. The client
+can retry once with a number above that floor while it still holds the
+installation lock. This lets an installation re-enroll after restoring an older
+counter. See the server README for deployment order and legacy compatibility.
+
+Switching server bindings clears downloaded cache/cursor and queues
 retained local snapshots again without resetting per-record revisions. Cloning
 an enrolled SQLite/config pair to two active machines is unsupported.
 
