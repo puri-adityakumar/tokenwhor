@@ -35,14 +35,18 @@ All 18 readers scan local agent data in **read-only mode** inside isolated, time
 
 Choose Homebrew, GitHub Releases, or build from source. Desktop and CLI/TUI install independently and share the same local SQLite history.
 
-### Homebrew (macOS)
+### Homebrew (macOS & Linux CLI)
 
 ```sh
-# Desktop app + menu-bar widget
-brew install --cask --no-quarantine puri-adityakumar/tokenwhor/tokenwhor-desktop
+# Tap this repository once (Homebrew 7+ also requires `brew trust`)
+brew tap puri-adityakumar/tokenwhor https://github.com/puri-adityakumar/tokenwhor
+brew trust puri-adityakumar/tokenwhor
 
-# CLI + Terminal UI
+# CLI + Terminal UI (macOS Apple Silicon & Linux x86_64)
 brew install puri-adityakumar/tokenwhor/tokenwhor
+
+# Desktop app + menu-bar widget (macOS Apple Silicon)
+brew install --cask --no-quarantine puri-adityakumar/tokenwhor/tokenwhor-desktop
 ```
 
 To update later:
